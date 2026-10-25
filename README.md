@@ -1,6 +1,33 @@
 # Pac Man ING2
 
-A Pac-Man style game with randomly generated mazes, built with SDL2.
+A Pac-Man style game written in C with SDL2. Every level is a freshly
+generated random maze: eat the dots, avoid the ghosts, and try to beat the
+high score table.
+
+## Download and play
+
+```bash
+git clone https://github.com/NinjaShadowBoy/Pac-Man-ING2.git
+cd Pac-Man-ING2
+```
+
+On Windows you can play straight away: double-click `Projectp.exe` in the
+repository folder. The SDL2 DLLs it needs are next to it.
+
+On Linux or macOS, build it first (see below).
+
+Always start the game from the repository root, because it loads `images/`,
+`sounds/`, `fonts/` and `data/` by relative path.
+
+### Controls
+
+| Key | Action |
+|---|---|
+| Arrow keys | Move Pac-Man, and navigate menus |
+| Enter | Select a menu option |
+| Space | Pause and resume |
+
+High scores are saved in `data/`.
 
 ## Canonical build system
 
