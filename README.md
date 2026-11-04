@@ -8,6 +8,24 @@ The canonical/reproducible build entry point is now **CMake** (`CMakeLists.txt` 
 
 `Projectp.dev` is kept as an optional legacy IDE project file for Dev-C++ users, but it is **not** the source of truth for CI/release builds.
 
+## Source layout
+
+All the C code is in `src/`. Each module has a header with its interface and a `.c` file with its implementation.
+
+| Module | Role |
+| --- | --- |
+| `main.c` | Startup, main menu, level selection, shutdown |
+| `game.c` | One level: rules, collisions, HUD, pause menu |
+| `pac.c`, `ghost.c` | Pac Man and the ghosts (movement, targets, drawing) |
+| `maze.c` | The plane (grid of cells), links, food, maze generation, path finding. No SDL |
+| `maze_draw.c` | Drawing the plane |
+| `save.c` | High scores, unlocked levels and leader board files. No SDL |
+| `menu.c`, `screens.c`, `button.c` | Menus, leader board, credits, score count, name entry, text |
+| `assets.c`, `audio.c` | Textures and sounds, loaded once at startup |
+| `platform.c`, `config.h` | Finding the game folder, constants |
+
+The game reads `images/`, `fonts/`, `sounds/` and `data/` relative to the game folder. It finds that folder from the current directory, the executable's directory, or its parent, so `./build/Projectp` works from the repository root or from `build/`.
+
 ## Dependencies
 
 You need the following development packages:
@@ -62,9 +80,27 @@ Run:
 ./build/Projectp.exe
 ```
 
+## Tests
+
+The unit tests cover the maze logic and the save files. They do not need SDL and run with CTest:
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+To check for memory errors, configure with sanitizers (GCC or Clang on Linux/macOS):
+
+```bash
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DPACMAN_ENABLE_SANITIZERS=ON -DPACMAN_BUILD_SMOKE_TEST=ON
+cmake --build build-asan -j
+ctest --test-dir build-asan --output-on-failure
+```
+
+`pacman_smoke` drives the real game with scripted input on SDL's dummy video and audio drivers: a level played to game over, Random and Crazy levels, menus, name entry and the full `main()` flow. It writes to `data/`, so run it from a copy of the game folder. It takes about three minutes.
+
 ## Legacy Dev-C++/MinGW makefile (optional)
 
-`Makefile.win` is kept for compatibility and now supports configurable paths.
+`Makefile.win` is kept for compatibility and supports configurable paths. It compiles every file in `src/` into `obj/`.
 
 Examples:
 
