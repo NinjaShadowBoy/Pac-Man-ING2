@@ -58,3 +58,48 @@ jobs:
           cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release
           ctest --test-dir build --output-on-failure
+
+  # The Windows release: one .exe with SDL and the game files built in, a zip
+  # of it, and an Inno Setup installer. SDL comes from the release files in
+  # SDL2/x86_64-w64-mingw32, linked statically.
+  windows-package:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MSYS2 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-cmake
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Configure + build + test
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+            -DPACMAN_STATIC_SDL=ON -DPACMAN_EMBED_ASSETS=ON \
+            -DPACMAN_ISCC="C:/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          cmake --build build --config Release
+          ctest --test-dir build --output-on-failure
+
+      - name: Package
+        shell: msys2 {0}
+        run: |
+          cd build
+          cpack -C Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pacman-windows
+          path: |
+            build/Projectp.exe
+            build/PacMan-*-win64.zip
+            build/PacMan-*-win64.exe

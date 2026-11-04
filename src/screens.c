@@ -49,7 +49,10 @@ void screen_leaderboard(App *app) {
     buttons[0].rect.y = 100;
 
     Record records[LEADERBOARD_SIZE];
-    int numRecords = records_load(RECORDS_FILE, records, LEADERBOARD_SIZE);
+    int numRecords = 0;
+    if (records_load(app->recordsPath, records, LEADERBOARD_SIZE, &numRecords) == SAVE_INVALID) {
+        SDL_Log("The leader board in %s is damaged or was edited", app->recordsPath);
+    }
     const SDL_Color white = {230, 230, 230, 255};
     const SDL_Color cream = {230, 230, 150, 255};
     int y = buttons[0].rect.y + buttons[0].rect.h;

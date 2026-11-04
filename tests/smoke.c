@@ -2,7 +2,8 @@
 // and audio drivers, so it runs without a screen. Meant to be built with
 // AddressSanitizer to catch memory errors in the SDL code paths.
 //
-// Run it from a copy of the game folder: it writes data/ files.
+// It saves into a folder of its own (PACMAN_SAVE_DIR, by default
+// pacman_smoke_saves in the temp folder), so real saves are left alone.
 // See the "pacman_smoke" target in CMakeLists.txt.
 
 #include <SDL.h>
@@ -18,6 +19,7 @@
 #include "game.h"
 #include "menu.h"
 #include "platform.h"
+#include "resources.h"
 #include "screens.h"
 
 int pacman_main(int argc, char *argv[]); // main.c, renamed for this build
@@ -202,7 +204,13 @@ static const Step FULL_GAME[] = {
 };
 
 static bool init(App *app) {
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0 || !platform_enter_game_dir(ASSET_PROBE_FILE)) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
+        return false;
+    }
+    if (!resources_embedded() && !platform_enter_game_dir(ASSET_PROBE_FILE)) {
+        return false;
+    }
+    if (!app_open_saves(app)) {
         return false;
     }
     app->window = SDL_CreateWindow("smoke", 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT, 0);
@@ -212,7 +220,6 @@ static bool init(App *app) {
     }
     SDL_RenderSetLogicalSize(app->renderer, LOGICAL_WIDTH, LOGICAL_HEIGHT);
     audio_init();
-    progress_defaults(&app->progress);
     if (!assets_load(&app->assets, app->renderer)) {
         return false;
     }
@@ -226,15 +233,38 @@ static void shutdown(App *app) {
     audio_quit();
     SDL_DestroyRenderer(app->renderer);
     SDL_DestroyWindow(app->window);
+    app_close_saves(app);
     IMG_Quit();
     TTF_Quit();
     SDL_Quit();
+}
+
+// Use an empty save folder of our own
+static void use_test_saves(void) {
+    if (SDL_getenv(SAVE_DIR_ENV) == NULL) {
+        const char *temp = SDL_getenv("TMPDIR");
+        temp = temp != NULL ? temp : SDL_getenv("TEMP");
+        char dir[1024];
+        SDL_snprintf(dir, sizeof dir, "%s/pacman_smoke_saves", temp != NULL ? temp : ".");
+        SDL_setenv(SAVE_DIR_ENV, dir, 1);
+    }
+    char *dir = platform_save_dir();
+    if (dir != NULL) {
+        char path[1100];
+        SDL_snprintf(path, sizeof path, "%s%s", dir, PROGRESS_FILE);
+        remove(path);
+        SDL_snprintf(path, sizeof path, "%s%s", dir, RECORDS_FILE);
+        remove(path);
+        printf("saves in %s\n", dir);
+        SDL_free(dir);
+    }
 }
 
 int main(int argc, char *argv[]) {
     (void)argc;
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
     SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
+    use_test_saves();
     srand(1234);
 
     App app;
@@ -296,6 +326,15 @@ int main(int argc, char *argv[]) {
     int status = 1;
     RUN_PHASE("full game through main()", FULL_GAME, status = pacman_main(1, argv));
     EXPECT(status == 0);
+
+    // main() saved the progress when it quit
+    char *dir = platform_save_dir();
+    char *path = NULL;
+    Progress saved;
+    EXPECT(dir != NULL && SDL_asprintf(&path, "%s%s", dir, PROGRESS_FILE) > 0);
+    EXPECT(path != NULL && progress_load(&saved, path, MAX_LEVELS) == SAVE_OK);
+    SDL_free(path);
+    SDL_free(dir);
 
     if (failures > 0) {
         fprintf(stderr, "%d expectation(s) failed\n", failures);

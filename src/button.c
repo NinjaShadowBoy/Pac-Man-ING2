@@ -3,11 +3,13 @@
 #include <SDL_ttf.h>
 
 #include "config.h"
+#include "resources.h"
 
 Button button_create(SDL_Renderer *renderer, const char *fontFile, int fontSize, SDL_Color color, const char *text) {
     Button b = {.renderer = renderer, .texture = NULL, .rect = {0, 0, 0, 0}};
 
-    TTF_Font *font = TTF_OpenFont(fontFile, fontSize);
+    SDL_RWops *file = resource_open(fontFile);
+    TTF_Font *font = file != NULL ? TTF_OpenFontRW(file, 1, fontSize) : NULL;
     if (font == NULL) {
         SDL_Log("Cannot open font %s: %s", fontFile, TTF_GetError());
         return b;

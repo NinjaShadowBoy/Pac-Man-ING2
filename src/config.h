@@ -9,12 +9,24 @@
 #define LOGICAL_WIDTH 1400
 #define LOGICAL_HEIGHT 1000
 
-// Data files, relative to the game folder
-#define RECORDS_FILE "data/records.dat"
-#define PROGRESS_FILE "data/high.dat"
+// Save files, in the save folder. That folder comes from SDL_GetPrefPath:
+// %APPDATA%\ING2\Pac Man\ on Windows. Never change SAVE_ORG or SAVE_APP, or
+// players lose their saves.
+#define SAVE_ORG "ING2"
+#define SAVE_APP "Pac Man"
+#define PROGRESS_FILE "progress.sav"
+#define RECORDS_FILE "records.sav"
+// Environment variable naming another save folder. It also turns off the
+// import of the legacy files. The tests use it to leave real saves alone.
+#define SAVE_DIR_ENV "PACMAN_SAVE_DIR"
+
+// Text save files of the first version, relative to the game folder. They
+// are imported once, then renamed to *.imported
+#define LEGACY_PROGRESS_FILE "data/high.dat"
+#define LEGACY_RECORDS_FILE "data/records.dat"
 
 // A file that must exist in the game folder. Used to find the assets when the
-// game is started from another working directory.
+// game is started from another working directory and they are not built in.
 #define ASSET_PROBE_FILE "images/Pac0.png"
 
 // Fonts

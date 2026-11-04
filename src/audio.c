@@ -3,6 +3,8 @@
 #include <SDL.h>
 #include <SDL_mixer.h>
 
+#include "resources.h"
+
 #define DEFAULT_VOLUME (-1)
 
 typedef struct {
@@ -63,7 +65,8 @@ bool audio_init(void) {
         if (SOUND_FILES[s].file == NULL) {
             continue;
         }
-        chunks[s] = Mix_LoadWAV(SOUND_FILES[s].file);
+        SDL_RWops *file = resource_open(SOUND_FILES[s].file);
+        chunks[s] = file != NULL ? Mix_LoadWAV_RW(file, 1) : NULL;
         if (chunks[s] == NULL) {
             SDL_Log("Cannot load sound %s: %s", SOUND_FILES[s].file, Mix_GetError());
             continue;

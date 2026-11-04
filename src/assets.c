@@ -2,8 +2,11 @@
 
 #include <SDL_image.h>
 
+#include "resources.h"
+
 static SDL_Texture *load_texture(SDL_Renderer *renderer, const char *path) {
-    SDL_Texture *texture = IMG_LoadTexture(renderer, path);
+    SDL_RWops *file = resource_open(path);
+    SDL_Texture *texture = file != NULL ? IMG_LoadTexture_RW(renderer, file, 1) : NULL;
     if (texture == NULL) {
         SDL_Log("Cannot load image %s: %s", path, IMG_GetError());
     }

@@ -10,6 +10,7 @@
 #include "game.h"
 #include "menu.h"
 #include "platform.h"
+#include "resources.h"
 #include "save.h"
 #include "screens.h"
 
@@ -26,13 +27,14 @@ static bool app_init(App *app) {
         fatal(SDL_GetError());
         return false;
     }
-    if (!platform_enter_game_dir(ASSET_PROBE_FILE)) {
+    if (!resources_embedded() && !platform_enter_game_dir(ASSET_PROBE_FILE)) {
         fatal("Cannot find the game files (images, fonts, sounds).\n"
               "Run the game from its folder.");
         return false;
     }
-    if (!progress_load(&app->progress, PROGRESS_FILE, MAX_LEVELS)) {
-        SDL_Log("No saved progress in %s, starting fresh", PROGRESS_FILE);
+    if (!app_open_saves(app)) {
+        fatal("Out of memory.");
+        return false;
     }
 
     app->window = SDL_CreateWindow(WINDOW_TITLE, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, WINDOW_WIDTH,
@@ -84,15 +86,10 @@ static void app_shutdown(App *app) {
     if (app->window != NULL) {
         SDL_DestroyWindow(app->window);
     }
+    app_close_saves(app);
     IMG_Quit();
     TTF_Quit();
     SDL_Quit();
-}
-
-static void save_progress(const App *app) {
-    if (!progress_save(&app->progress, PROGRESS_FILE)) {
-        SDL_Log("Cannot save progress to %s", PROGRESS_FILE);
-    }
 }
 
 // Level menu for a mode. Returns the level (0 based) or -1 for Back
@@ -138,8 +135,8 @@ static void record_game(App *app, GameMode mode, int levelReached, int score) {
     Record record = {.level = levelReached, .score = score};
     record_sanitize_name(record.name, sizeof record.name, name);
     SDL_strlcpy(record.mode, game_mode_name(mode), sizeof record.mode);
-    if (!records_append(RECORDS_FILE, &record)) {
-        SDL_Log("Cannot save the record to %s", RECORDS_FILE);
+    if (!records_add(app->recordsPath, &record)) {
+        SDL_Log("Cannot save the record to %s", app->recordsPath);
     }
     audio_fade_out(SOUND_NAME_ENTRY, 1000);
 }
@@ -169,7 +166,7 @@ static void play_game(App *app, GameMode mode, int startLevel) {
         }
         record_game(app, mode, levelReached, score);
     }
-    save_progress(app);
+    app_save_progress(app);
     if (!app->quit) {
         screen_wipe(app, 0, 2000);
     }
@@ -228,7 +225,7 @@ int main(int argc, char *argv[]) {
     bool started = app_init(&app);
     if (started) {
         run_main_menu(&app);
-        save_progress(&app);
+        app_save_progress(&app);
     }
     app_shutdown(&app);
     return started ? EXIT_SUCCESS : EXIT_FAILURE;

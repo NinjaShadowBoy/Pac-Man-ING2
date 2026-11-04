@@ -1,3 +1,6 @@
-/build/
+/build*/
 /obj/
 *.o
+# Player data of the first version: saves are now in the user save folder
+/data/*.dat
+/data/*.imported

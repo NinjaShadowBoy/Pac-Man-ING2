@@ -1,11 +1,14 @@
 // Unit tests for the SDL-free modules (maze and save data).
 // Build with the "pacman_tests" CMake target, or directly:
-//   cc -std=c11 -Isrc tests/tests.c src/maze.c src/save.c -lm
+//   cc -std=c11 -Isrc tests/tests.c src/maze.c src/save.c src/siphash.c -lm
 // Run from any directory: the tests write their files to the temp folder.
 
 #include "maze.h"
 #include "save.h"
+#include "siphash.h"
 
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,13 +279,74 @@ static void temp_path(char *out, size_t size, const char *name) {
     snprintf(out, size, "%s/%s", dir, name);
 }
 
-static void test_records_file(void) {
+static bool file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f != NULL) {
+        fclose(f);
+    }
+    return f != NULL;
+}
+
+static void write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+// Read a whole small file. Returns its size, or -1
+static long read_bytes(const char *path, unsigned char *out, size_t max) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return -1;
+    }
+    size_t size = fread(out, 1, max, f);
+    fclose(f);
+    return (long)size;
+}
+
+static void write_bytes(const char *path, const unsigned char *data, size_t size) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fwrite(data, 1, size, f);
+        fclose(f);
+    }
+}
+
+static bool contains(const unsigned char *data, size_t size, const void *bytes, size_t len) {
+    for (size_t k = 0; k + len <= size; k++) {
+        if (memcmp(data + k, bytes, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_siphash(void) {
+    // Reference vectors: key 00 01 .. 0f, message 00 01 .. (n - 1)
+    uint8_t key[SIPHASH_KEY_SIZE];
+    uint8_t message[15];
+    for (int k = 0; k < SIPHASH_KEY_SIZE; k++) {
+        key[k] = (uint8_t)k;
+    }
+    for (int k = 0; k < 15; k++) {
+        message[k] = (uint8_t)k;
+    }
+    CHECK(siphash24(key, message, 0) == 0x726fdb47dd0e0e31ULL);
+    CHECK(siphash24(key, message, 1) == 0x74f839c593dc67fdULL);
+    CHECK(siphash24(key, message, 15) == 0xa129ca6149be45e5ULL);
+}
+
+static void test_records_text(void) {
     char path[512];
     temp_path(path, sizeof path, "pacman_test_records.dat");
     remove(path);
 
     Record out[8];
-    CHECK(records_load(path, out, 8) == 0); // Missing file
+    CHECK(records_load_text(path, out, 8) == 0); // Missing file
 
     FILE *f = fopen(path, "w");
     CHECK(f != NULL);
@@ -296,53 +360,248 @@ static void test_records_file(void) {
     }
     fputs(",x,1,1\n", f);
     fputs("High,Random,3,5000\n", f);
+    fputs("Same,Crazy,2,10\n", f);
     fclose(f);
 
-    Record r = {.level = 4, .score = 7000};
-    snprintf(r.name, sizeof r.name, "%s", "Me, myself");
-    snprintf(r.mode, sizeof r.mode, "%s", "Crazy");
-    CHECK(records_append(path, &r));
-
-    int n = records_load(path, out, 8);
+    int n = records_load_text(path, out, 8);
     CHECK(n == 3);
     if (n == 3) {
-        CHECK(out[0].score == 7000 && strcmp(out[0].name, "Me  myself") == 0);
-        CHECK(out[1].score == 5000);
-        CHECK(out[2].score == 10);
+        CHECK(out[0].score == 5000 && strcmp(out[0].name, "High") == 0);
+        CHECK(strcmp(out[1].name, "Low") == 0 && strcmp(out[2].name, "Same") == 0); // Ties keep file order
     }
-    CHECK(records_load(path, out, 1) == 1 && out[0].score == 7000);
+    CHECK(records_load_text(path, out, 1) == 1 && out[0].score == 5000);
     remove(path);
 }
 
-static void test_progress_file(void) {
+static void test_progress_text(void) {
     char path[512];
     temp_path(path, sizeof path, "pacman_test_high.dat");
     remove(path);
 
     Progress progress;
-    CHECK(!progress_load(&progress, path, 30));
+    CHECK(!progress_load_text(&progress, path, 30));
     CHECK(progress.unlockedLevels[MODE_CLASSIC] == 1 && progress.highScore[MODE_CRAZY] == 0);
 
-    FILE *f = fopen(path, "w");
-    CHECK(f != NULL);
-    if (f == NULL) {
-        return;
-    }
-    fputs("10520\n32260\n-5\n99\n0\n", f); // Negative score, too many levels, missing line
-    fclose(f);
-    CHECK(progress_load(&progress, path, 30));
+    write_text(path, "10520\n32260\n-5\n99\n0\n"); // Negative score, too many levels, missing line
+    CHECK(progress_load_text(&progress, path, 30));
     CHECK(progress.highScore[MODE_CLASSIC] == 10520);
     CHECK(progress.highScore[MODE_CRAZY] == 0);
     CHECK(progress.unlockedLevels[MODE_CLASSIC] == 30);
     CHECK(progress.unlockedLevels[MODE_RANDOM] == 1);
     CHECK(progress.unlockedLevels[MODE_CRAZY] == 1);
-
-    progress.unlockedLevels[MODE_CRAZY] = 7;
-    CHECK(progress_save(&progress, path));
-    Progress again;
-    CHECK(progress_load(&again, path, 30));
-    CHECK(memcmp(&again, &progress, sizeof again) == 0);
     remove(path);
+}
+
+static SaveStatus load_any(const char *path, bool isProgress) {
+    Progress progress;
+    Record records[RECORDS_MAX];
+    int count;
+    return isProgress ? progress_load(&progress, path, 30) : records_load(path, records, RECORDS_MAX, &count);
+}
+
+// Every change to a save file must make it invalid
+static void check_tampering_detected(const char *path, bool isProgress) {
+    unsigned char good[8192];
+    long size = read_bytes(path, good, sizeof good);
+    CHECK(size > 20 && load_any(path, isProgress) == SAVE_OK);
+    if (size <= 20) {
+        return;
+    }
+    unsigned char bad[sizeof good + 1];
+    int undetected = 0;
+    for (long k = 0; k < size; k++) {
+        for (int bit = 0; bit < 8; bit++) {
+            memcpy(bad, good, (size_t)size);
+            bad[k] ^= (unsigned char)(1 << bit);
+            write_bytes(path, bad, (size_t)size);
+            undetected += load_any(path, isProgress) != SAVE_INVALID;
+        }
+    }
+    CHECK(undetected == 0);
+
+    // Truncated, or one byte too many
+    memcpy(bad, good, (size_t)size);
+    bad[size] = 0;
+    for (long newSize = 0; newSize <= size + 1; newSize++) {
+        if (newSize != size) {
+            write_bytes(path, bad, (size_t)newSize);
+            CHECK(load_any(path, isProgress) == SAVE_INVALID);
+        }
+    }
+    write_bytes(path, good, (size_t)size);
+}
+
+static void test_progress_file(void) {
+    char path[512];
+    char tempPath[600];
+    temp_path(path, sizeof path, "pacman_test_progress.sav");
+    snprintf(tempPath, sizeof tempPath, "%s.tmp", path);
+    remove(path);
+
+    Progress progress;
+    progress.highScore[MODE_CLASSIC] = 7;
+    CHECK(progress_load(&progress, path, 30) == SAVE_MISSING);
+    CHECK(progress.highScore[MODE_CLASSIC] == 0 && progress.unlockedLevels[MODE_CRAZY] == 1);
+
+    Progress saved = {.highScore = {10520, 32260, -5}, .unlockedLevels = {21, 99, 0}};
+    CHECK(progress_save(&saved, path));
+    CHECK(!file_exists(tempPath));
+    CHECK(progress_load(&progress, path, 30) == SAVE_OK);
+    CHECK(progress.highScore[MODE_CLASSIC] == 10520 && progress.highScore[MODE_RANDOM] == 32260);
+    CHECK(progress.highScore[MODE_CRAZY] == 0);
+    CHECK(progress.unlockedLevels[MODE_CLASSIC] == 21);
+    CHECK(progress.unlockedLevels[MODE_RANDOM] == 30); // Clamped to maxLevels
+    CHECK(progress.unlockedLevels[MODE_CRAZY] == 1);
+
+    // Saving again replaces the file
+    saved.highScore[MODE_CRAZY] = 10540;
+    CHECK(progress_save(&saved, path));
+    CHECK(progress_load(&progress, path, 30) == SAVE_OK && progress.highScore[MODE_CRAZY] == 10540);
+
+    // The values are not readable in the file
+    unsigned char bytes[256];
+    long size = read_bytes(path, bytes, sizeof bytes);
+    CHECK(size == 12 + 24 + 8);
+    const unsigned char score[4] = {0x18, 0x29, 0, 0}; // 10520, little endian
+    CHECK(size > 0 && !contains(bytes, (size_t)size, "10520", 5));
+    CHECK(size > 0 && !contains(bytes, (size_t)size, score, sizeof score));
+
+    check_tampering_detected(path, true);
+
+    // A text file is not a save file
+    write_text(path, "10520\n32260\n10540\n21\n11\n11\n");
+    progress.highScore[MODE_CLASSIC] = 7;
+    CHECK(progress_load(&progress, path, 30) == SAVE_INVALID);
+    CHECK(progress.highScore[MODE_CLASSIC] == 0);
+    remove(path);
+}
+
+static Record make_record(const char *name, const char *mode, int level, int score) {
+    Record r = {.level = level, .score = score};
+    snprintf(r.name, sizeof r.name, "%s", name);
+    snprintf(r.mode, sizeof r.mode, "%s", mode);
+    return r;
+}
+
+static void test_records_file(void) {
+    char path[512];
+    char progressPath[512];
+    temp_path(path, sizeof path, "pacman_test_records.sav");
+    temp_path(progressPath, sizeof progressPath, "pacman_test_progress2.sav");
+    remove(path);
+
+    Record out[RECORDS_MAX];
+    int count = 5;
+    CHECK(records_load(path, out, RECORDS_MAX, &count) == SAVE_MISSING && count == 0);
+
+    Record r = make_record("Low", "Classic", 0, 10);
+    CHECK(records_add(path, &r));
+    r = make_record("Me, myself", "Crazy", 4, 7000);
+    CHECK(records_add(path, &r));
+    r = make_record("Zo\xC3\xAB\n", "Random", 2, 10); // Same score as Low: goes after it
+    CHECK(records_add(path, &r));
+
+    CHECK(records_load(path, out, RECORDS_MAX, &count) == SAVE_OK && count == 3);
+    if (count == 3) {
+        CHECK(out[0].score == 7000 && strcmp(out[0].name, "Me  myself") == 0 && out[0].level == 4);
+        CHECK(strcmp(out[0].mode, "Crazy") == 0);
+        CHECK(strcmp(out[1].name, "Low") == 0 && strcmp(out[2].name, "Zo\xC3\xAB") == 0);
+    }
+    CHECK(records_load(path, out, 1, &count) == SAVE_OK && count == 1 && out[0].score == 7000);
+
+    unsigned char bytes[8192];
+    long size = read_bytes(path, bytes, sizeof bytes);
+    CHECK(size > 0 && !contains(bytes, (size_t)size, "myself", 6) && !contains(bytes, (size_t)size, "Classic", 7));
+
+    check_tampering_detected(path, false);
+
+    // A progress file is not a records file, even with a valid signature
+    Progress progress;
+    progress_defaults(&progress);
+    CHECK(progress_save(&progress, progressPath));
+    CHECK(records_load(progressPath, out, RECORDS_MAX, &count) == SAVE_INVALID && count == 0);
+    remove(progressPath);
+
+    // The file keeps the best RECORDS_MAX
+    remove(path);
+    for (int k = 0; k < RECORDS_MAX + 5; k++) {
+        r = make_record("Player", "Classic", k, 1000 + k);
+        records_add(path, &r);
+    }
+    CHECK(records_load(path, out, RECORDS_MAX, &count) == SAVE_OK && count == RECORDS_MAX);
+    CHECK(out[0].score == 1000 + RECORDS_MAX + 4 && out[RECORDS_MAX - 1].score == 1005);
+    r = make_record("Too low", "Classic", 0, 1);
+    CHECK(records_add(path, &r));
+    CHECK(records_load(path, out, RECORDS_MAX, &count) == SAVE_OK && out[RECORDS_MAX - 1].score == 1005);
+
+    // An edited leader board is replaced by a new one
+    write_text(path, "Cheater,Classic,29,999999\n");
+    CHECK(records_load(path, out, RECORDS_MAX, &count) == SAVE_INVALID && count == 0);
+    r = make_record("Honest", "Random", 1, 50);
+    CHECK(records_add(path, &r));
+    CHECK(records_load(path, out, RECORDS_MAX, &count) == SAVE_OK && count == 1);
+    CHECK(count == 1 && strcmp(out[0].name, "Honest") == 0);
+    remove(path);
+}
+
+static void test_import(void) {
+    char textProgress[512], textRecords[512], progressPath[512], recordsPath[512];
+    char importedProgress[600], importedRecords[600];
+    temp_path(textProgress, sizeof textProgress, "pacman_test_import_high.dat");
+    temp_path(textRecords, sizeof textRecords, "pacman_test_import_records.dat");
+    temp_path(progressPath, sizeof progressPath, "pacman_test_import_progress.sav");
+    temp_path(recordsPath, sizeof recordsPath, "pacman_test_import_records.sav");
+    snprintf(importedProgress, sizeof importedProgress, "%s.imported", textProgress);
+    snprintf(importedRecords, sizeof importedRecords, "%s.imported", textRecords);
+    remove(progressPath);
+    remove(recordsPath);
+    remove(importedProgress);
+    remove(importedRecords);
+
+    // Nothing to import
+    remove(textProgress);
+    remove(textRecords);
+    CHECK(!progress_import(textProgress, progressPath, 30));
+    CHECK(!records_import(textRecords, recordsPath));
+    CHECK(!file_exists(progressPath) && !file_exists(recordsPath));
+
+    write_text(textProgress, "10520\n32260\n10540\n21\n11\n11\n");
+    write_text(textRecords, " Alex,Classic,0,1080\nNelson B tester,Random,2,8520\nbad line\n,\xEF\xBF\xBD,1,5\n");
+    CHECK(progress_import(textProgress, progressPath, 30));
+    CHECK(records_import(textRecords, recordsPath));
+    CHECK(!file_exists(textProgress) && file_exists(importedProgress));
+    CHECK(!file_exists(textRecords) && file_exists(importedRecords));
+
+    Progress progress;
+    CHECK(progress_load(&progress, progressPath, 30) == SAVE_OK);
+    CHECK(progress.highScore[MODE_CLASSIC] == 10520 && progress.highScore[MODE_RANDOM] == 32260);
+    CHECK(progress.highScore[MODE_CRAZY] == 10540);
+    CHECK(progress.unlockedLevels[MODE_CLASSIC] == 21 && progress.unlockedLevels[MODE_RANDOM] == 11);
+    CHECK(progress.unlockedLevels[MODE_CRAZY] == 11);
+
+    Record out[RECORDS_MAX];
+    int count;
+    CHECK(records_load(recordsPath, out, RECORDS_MAX, &count) == SAVE_OK && count == 3);
+    if (count == 3) {
+        CHECK(strcmp(out[0].name, "Nelson B tester") == 0 && out[0].score == 8520 && out[0].level == 2);
+        CHECK(strcmp(out[1].name, "Alex") == 0 && strcmp(out[1].mode, "Classic") == 0);
+        CHECK(strcmp(out[2].name, "Anonymous") == 0 && strcmp(out[2].mode, "\xEF\xBF\xBD") == 0);
+    }
+
+    // Only once: an edited text file does not replace existing saves
+    write_text(textProgress, "999999\n999999\n999999\n30\n30\n30\n");
+    write_text(textRecords, "Cheater,Classic,29,999999\n");
+    CHECK(!progress_import(textProgress, progressPath, 30));
+    CHECK(!records_import(textRecords, recordsPath));
+    CHECK(progress_load(&progress, progressPath, 30) == SAVE_OK && progress.highScore[MODE_CLASSIC] == 10520);
+    CHECK(records_load(recordsPath, out, RECORDS_MAX, &count) == SAVE_OK && count == 3);
+
+    remove(textProgress);
+    remove(textRecords);
+    remove(progressPath);
+    remove(recordsPath);
+    remove(importedProgress);
+    remove(importedRecords);
 }
 
 int main(void) {
@@ -353,8 +612,12 @@ int main(void) {
     test_color_wave();
     test_sanitize_name();
     test_parse_record();
-    test_records_file();
+    test_siphash();
+    test_records_text();
+    test_progress_text();
     test_progress_file();
+    test_records_file();
+    test_import();
     if (failures > 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
