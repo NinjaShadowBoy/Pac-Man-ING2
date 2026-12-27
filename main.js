@@ -8,6 +8,11 @@ const KEYS = { ArrowUp: 0, ArrowRight: 1, ArrowDown: 2, ArrowLeft: 3, Enter: 4, 
 const ENTER = 4, SPACE = 5, MUTE = 8, OTHER = 9
 /** After a longer pause than this, such as in a hidden tab, the game goes on where it was. */
 const LONGEST_FRAME_MS = 100
+/**
+ * Some phones ask for 120 pictures a second. If one takes longer than `QUICK_MS`, every other one is left out:
+ * 60 that come evenly look smoother than as many as the phone can manage, and keep it cooler.
+ */
+const SHORTEST_FRAME_MS = 10, QUICK_MS = 3
 
 const canvas = document.getElementById("screen")
 const context = canvas.getContext("2d", { alpha: false })
@@ -98,11 +103,20 @@ function play() {
                 end(() => reject(error))
             }
         }
+        let drawnAt = 0
+        let cost = 0
+        const draw = now => {
+            if (cost > QUICK_MS && now - drawnAt < SHORTEST_FRAME_MS) return
+            drawnAt = now
+            const start = performance.now()
+            game.draw()
+            cost += (performance.now() - start - cost) / 30
+        }
         const frame = now => {
             catchUp?.(now)
             if (!catchUp) return
             try {
-                game.draw(context)
+                draw(now)
                 panel.show(game.wish())
                 requestAnimationFrame(frame)
             } catch (error) {
@@ -201,7 +215,7 @@ document.addEventListener("visibilitychange", () => {
 })
 
 try {
-    const module = await loadModule()
+    const module = await loadModule(picture => context.putImageData(picture, 0, 0))
     let message = invitation("start")
     for (;;) {
         await waitAtGate(message)

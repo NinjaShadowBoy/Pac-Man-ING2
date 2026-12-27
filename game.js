@@ -3,9 +3,16 @@
 const WIDTH = 1280, HEIGHT = 720
 const COMMAND_NUMBERS = 6, MAX_COMMANDS = 256
 
-export async function loadModule() {
+/** `show` gets each new picture. It is only good during the call, as it is the game's own memory. */
+export async function loadModule(show) {
+    const page = {
+        pac_show(at, size) {
+            const pixels = new Uint8ClampedArray(instance.exports.memory.buffer, at >>> 0, size)
+            show(new ImageData(pixels, WIDTH, HEIGHT))
+        },
+    }
     const [{ instance }, assets] = await Promise.all([
-        fetchFile("pacman.wasm").then(response => WebAssembly.instantiateStreaming(response)),
+        fetchFile("pacman.wasm").then(response => WebAssembly.instantiateStreaming(response, { env: page })),
         fetchFile("assets.bin").then(response => response.arrayBuffer()),
     ])
     instance.exports.__wasm_call_ctors?.()
@@ -60,14 +67,12 @@ class Module {
 class Game {
     #calls
     #handle
-    #pixels
     #commands
     #save
 
     constructor(calls, handle) {
         this.#calls = calls
         this.#handle = handle
-        this.#pixels = new Buffer(calls, WIDTH * HEIGHT * 4)
         this.#commands = new Buffer(calls, MAX_COMMANDS * COMMAND_NUMBERS * 8)
         this.#save = new Buffer(calls, 16384)
     }
@@ -77,10 +82,9 @@ class Game {
         return this.#calls.pac_advance(this.#handle, ms) === 0
     }
 
-    draw(context) {
-        this.#calls.pac_draw(this.#handle, this.#pixels.at, this.#pixels.size)
-        const { buffer, byteOffset, length } = this.#pixels.bytes
-        context.putImageData(new ImageData(new Uint8ClampedArray(buffer, byteOffset, length), WIDTH, HEIGHT), 0, 0)
+    /** Shows the picture, unless it is still the same. */
+    draw() {
+        this.#calls.pac_draw(this.#handle)
     }
 
     key(code, down) {
@@ -126,7 +130,7 @@ class Game {
 
     end() {
         this.#calls.pac_drop(this.#handle)
-        for (const buffer of [this.#pixels, this.#commands, this.#save]) buffer.free()
+        for (const buffer of [this.#commands, this.#save]) buffer.free()
     }
 }
 
