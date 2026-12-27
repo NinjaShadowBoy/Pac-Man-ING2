@@ -22,6 +22,26 @@ pub enum Event {
     Text(u32)
     MouseMove { x: f64, y: f64 }
     MouseDown { x: f64, y: f64 }
+    /// A finger that touched the window for a moment.
+    Tap { x: f64, y: f64 }
+    /// The way a finger swiped in a level. Unlike with the arrow keys, Pac-Man remembers it until it
+    /// can go there, because nobody swipes at the exact moment.
+    Steer(Heading)
+}
+
+/// What the game would do with input now. A touch screen needs to know, as it has no keys.
+@derive(Copy, Eq, Show)
+pub enum Wish {
+    Nothing
+    /// Any key goes on.
+    AnyKey
+    /// An entry of a menu.
+    Choice
+    /// A way for Pac-Man to go.
+    Way
+    /// An entry of the pause menu.
+    PauseChoice
+    Name
 }
 
 /// Input waits here until a screen asks for it: what is pressed during a wipe reaches the screen

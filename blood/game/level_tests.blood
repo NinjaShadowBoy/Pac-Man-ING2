@@ -90,3 +90,80 @@ test "a cleared level counts at once, for good" {
     let later: Game = Game.new(blank_assets(), Save.decode(game.save.encode())?, 2)
     assert later.save == game.save
 }
+
+/// Steers Pac-Man from the start of the first classic level, after the jingle, and says where it is
+/// `ms` later.
+fn cell_after(events: [Event], ms: i64) -> Cell {
+    let game: Game = Game.at_level(blank_assets(), Save.new(), 1, .Classic, 0)
+    game.advance(6000)
+    for event in events {
+        game.send(event)
+        game.advance(20)
+    }
+    game.advance(ms)
+    let .Some(level) = game.level() else { return Cell { i: -1, j: -1 } }
+    level.pac.cell
+}
+
+/// The first turn off the way right or left of the start: the way to it, and the way it goes.
+fn first_turn(maze: Maze) -> Option<(Heading, Heading)> {
+    let start: Cell = maze.grid.start()
+    for way in [Heading.Right, Heading.Left] {
+        let c: Cell = start
+        while maze.neighbour(c, way) is .Some(next) {
+            c = next
+            for turn in [Heading.Up, Heading.Down] {
+                if maze.neighbour(c, turn).is_some() && maze.neighbour(start, turn).is_none() { return .Some((way, turn)) }
+            }
+        }
+    }
+    .None
+}
+
+test "a swipe is remembered until the corner, a key is not" {
+    let game: Game = Game.at_level(blank_assets(), Save.new(), 1, .Classic, 0)
+    let .Some(level) = game.level() else { assert false; return }
+    let row: i32 = level.maze.grid.start().j
+    let .Some((way, turn)) = first_turn(level.maze) else { assert false; return }
+    assert cell_after([.Steer(way), .Steer(turn)], 1500).j != row
+    let (key, turn_key): (Key, Key) = (if way == .Right { .Right } else { .Left }, if turn == .Up { .Up } else { .Down })
+    assert cell_after([.KeyDown(key), .KeyDown(turn_key)], 1500).j == row
+}
+
+test "a tap in the pause menu chooses first, and confirms the second time" {
+    for flat in [true, false] {
+        let save: Save = Save.new()
+        save.settings = Settings { flat, ..save.settings }
+        let game: Game = Game.at_level(blank_assets(), move save, 1, .Classic, 0)
+        game.advance(6000)
+        assert game.wish() == .Way
+        game.send(.KeyDown(.Space))
+        game.advance(10)
+        assert game.wish() == .PauseChoice
+        let .Some(level) = game.level() else { assert false; return }
+        let hud: Hud = if flat { level.hud } else { level.hud.in_corners() }
+        let (x, y): (f64, f64) = from_logical((hud.pause.x + 20).to_f64(), hud.pause.y.to_f64() + hud.pause_line.to_f64() * 2.5)
+        game.send(.Tap { x: 5.0, y: 5.0 })
+        game.send(.Tap { x, y })
+        game.advance(10)
+        assert game.wish() == .PauseChoice
+        game.send(.Tap { x, y })
+        game.advance(10)
+        assert game.wish() == .Choice
+    }
+}
+
+test "the first tap chooses an entry, the second confirms it" {
+    let m: Mixer = Mixer.new(Settings {})
+    let inbox: Inbox = Inbox.new()
+    let menu: Menu = Menu.main(0, true, blank_assets().fonts)
+    for n in 0..menu.boxes.len() { menu.boxes[n] = Box2 { at: Point { x: 100, y: n.to_i32() * 50 }, size: Size { w: 200, h: 50 } } }
+    let (x, y): (f64, f64) = from_logical(150.0, 125.0)
+    inbox.push(.Tap { x, y })
+    menu.read_input(mut inbox, mut m)
+    assert menu.chosen == 2
+    assert !menu.closing
+    inbox.push(.Tap { x, y })
+    menu.read_input(mut inbox, mut m)
+    assert menu.closing
+}

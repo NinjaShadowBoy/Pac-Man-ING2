@@ -230,6 +230,17 @@ pub fn draw_level(mut c: Canvas, assets: Assets, l: Level, icons: [Frames; 3], f
     for at in l.popups { c.text(fonts, .Joystix15, POPUP, at, Colour { r: 0, g: 255, b: 255 }) }
 }
 
+/// The entry of the pause menu at a place in the window. The gaps around the entries belong to them, as
+/// a finger is wide.
+pub fn Hud.pause_option_at(hud: Hud, x: f64, y: f64) -> Option<PauseOption> {
+    let (lx, ly): (f64, f64) = to_logical(x, y)
+    let line: f64 = hud.pause_line.to_f64()
+    let across: f64 = lx - hud.pause.x.to_f64()
+    let down: f64 = ly - hud.pause.y.to_f64()
+    if across < -25.0 || across > 375.0 || down < -line / 2.0 || down > line * 3.5 { return .None }
+    .Some(PAUSE_OPTIONS[std.num.clamp((down / line).to_i32(), 0, 2).to_u64()])
+}
+
 fn draw_pause_menu(mut c: Canvas, fonts: Fonts, hud: Hud, chosen: PauseOption) {
     for n in 0..PAUSE_OPTIONS.len() {
         let name: str = match PAUSE_OPTIONS[n] {

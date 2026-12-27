@@ -242,7 +242,7 @@ pub fn draw_carver_in_3d(mut c: Canvas, mut s: Scene, assets: Assets, carver: Ca
 const WHOLE_SHOWN: f32 = 640.0
 
 /// The panel's parts, in the corners of the window.
-fn Hud.in_corners(h: Hud) -> Hud {
+pub fn Hud.in_corners(h: Hud) -> Hud {
     let left: i32 = -160
     let right: i32 = 1225
     let health: Rect = Rect { x: left.to_f32(), y: h.health.y - h.title.y.to_f32() + 25.0, w: h.health.w, h: h.health.h }

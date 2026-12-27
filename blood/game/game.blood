@@ -141,6 +141,16 @@ priv fn Game.is_in_menu(g: Game) -> bool {
     }
 }
 
+pub fn Game.wish(g: Game) -> Wish {
+    match g.screen {
+        .Boot | .Wipe { .. } | .Over => .Nothing,
+        .MainMenu(_) | .LevelMenu { .. } | .SettingsMenu(_) => .Choice,
+        .LeaderBoard { .. } | .Credits { .. } | .Carving(_) | .Tally(_) => .AnyKey,
+        .Playing(level) => if level.paused.is_some() { .PauseChoice } else { .Way },
+        .NameEntry(_) => .Name
+    }
+}
+
 pub fn Game.change_settings(mut g: Game, settings: Settings) {
     g.mixer.change_settings(settings)
     g.keep_settings()

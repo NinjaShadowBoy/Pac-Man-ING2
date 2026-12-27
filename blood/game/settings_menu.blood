@@ -84,7 +84,7 @@ pub fn SettingsMenu.read_input(mut m: SettingsMenu, mut inbox: Inbox, mut mixer:
                     mixer.play(CLICK)
                 }
             },
-            .MouseDown { x, y } => {
+            .MouseDown { x, y } | .Tap { x, y } => {
                 if row_at(x, y) is .Some(n) {
                     m.chosen = n
                     m.click(mut mixer, to_logical(x, y).0)

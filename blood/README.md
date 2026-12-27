@@ -29,6 +29,11 @@ it also needs `sudo apt install libx11-dev libxrender-dev libpulse-dev`.
 | Escape | leave the settings |
 | F11 | full screen (Linux program) |
 
+On a phone or tablet, swipe anywhere to move: Pac-Man remembers the last swipe until it can turn that way,
+and one stroke can take several turns. In the menus, swipe to an entry or tap it, then tap it again or press
+OK. There are buttons for pause, sound and full screen (which iPhones do not have). The picture is largest
+with the phone held sideways.
+
 **Settings**, in the main menu and the pause menu, has the volume of everything, of music and of
 effects, the music for the levels and the menu, and the view.
 
@@ -50,7 +55,8 @@ To add a track, put the file in `web/sounds/music`, add it to the first part of 
 - `game/`: the whole game: rules, screens, drawing, mixer. It has no access to the outside
   (`caps: []`), and time only passes through `Game.advance`, so the same input gives the same game.
 - `wasm/`: the few calls the page makes.
-- `web/`: the page. It passes on keys, shows the picture, plays the sounds and stores the save.
+- `web/`: the page. It passes on keys and swipes (`touch.js`), shows the picture, plays the sounds and
+  stores the save.
 - `desktop/`: the Linux program: a window, the sound, and the save. `vendor/minimp3` reads the music.
 - `tools/`: `pack` makes `web/assets.bin` from `assets/`; `replay` plays a script without a screen;
   `bake_fonts.c` makes `assets/fonts.bin` and is only needed again if a font changes.
@@ -72,7 +78,8 @@ and sound against runs that were compared with the C game. They need `web/assets
 - The 3D view is new, and the default. With it off, the picture is the original's.
 - Where the original flashed random colours (the walls after a power-up, the portals, the last life's
   frame), the rings of one rainbow now spread over the whole board. See `game/ripple.blood`.
-- The mouse chooses the entry it points at.
+- The mouse chooses the entry it points at, in the pause menu too.
+- It can be played on a touch screen.
 
 ## Before you publish it
 

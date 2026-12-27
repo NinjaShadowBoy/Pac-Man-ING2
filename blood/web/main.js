@@ -1,10 +1,11 @@
 import { Speakers } from "./audio.js"
 import { fetchFile, loadModule } from "./game.js"
+import { WISH, TouchPanel, followFingers, invitation, noticeTouch } from "./touch.js"
 
 const SAVE_KEY = "pac-man-blood"
 /** The places of `pacman.Key`'s names in game/input.blood. */
 const KEYS = { ArrowUp: 0, ArrowRight: 1, ArrowDown: 2, ArrowLeft: 3, Enter: 4, " ": 5, Backspace: 6, Escape: 7, m: 8, M: 8 }
-const MUTE = 8, OTHER = 9
+const ENTER = 4, SPACE = 5, MUTE = 8, OTHER = 9
 /** After a longer pause than this, such as in a hidden tab, the game goes on where it was. */
 const LONGEST_FRAME_MS = 100
 
@@ -102,6 +103,7 @@ function play() {
             if (!catchUp) return
             try {
                 game.draw(context)
+                panel.show(game.wish())
                 requestAnimationFrame(frame)
             } catch (error) {
                 end(() => reject(error))
@@ -125,7 +127,25 @@ function isForBrowser(event) {
     return event.ctrlKey || event.metaKey || event.altKey || /^F\d+$/.test(event.key)
 }
 
+/** Presses a key and lets it go. */
+function press(code) {
+    send(game => {
+        game.key(code, true)
+        game.key(code, false)
+    })
+}
+
+/** Where on the picture something on the page is. */
+function onPicture(clientX, clientY) {
+    const box = canvas.getBoundingClientRect()
+    return [(clientX - box.left) * canvas.width / box.width, (clientY - box.top) * canvas.height / box.height]
+}
+
+/** The phone's keyboard writes in a box of its own. */
+const isInBox = event => event.target instanceof HTMLInputElement
+
 addEventListener("keydown", event => {
+    if (isInBox(event)) return
     // AltGr counts as Ctrl and Alt on some systems, and is needed to type some letters.
     const typed = [...event.key].length === 1 && (!isForBrowser(event) || event.getModifierState("AltGraph"))
     if (!game || (isForBrowser(event) && !typed)) return
@@ -137,24 +157,52 @@ addEventListener("keydown", event => {
     })
 })
 
-addEventListener("keyup", event => send(game => game.key(KEYS[event.key] ?? OTHER, false)))
+addEventListener("keyup", event => {
+    if (!isInBox(event)) send(game => game.key(KEYS[event.key] ?? OTHER, false))
+})
 
-for (const type of ["mousemove", "mousedown"]) {
+for (const type of ["pointermove", "pointerdown"]) {
     canvas.addEventListener(type, event => {
-        const box = canvas.getBoundingClientRect()
-        const x = (event.clientX - box.left) * canvas.width / box.width
-        const y = (event.clientY - box.top) * canvas.height / box.height
-        send(game => game.pointer(x, y, type === "mousedown"))
+        if (event.pointerType !== "mouse") return
+        send(game => game.pointer(...onPicture(event.clientX, event.clientY), type === "pointerdown" ? "press" : "move"))
     })
 }
 
+noticeTouch()
+followFingers(document.querySelector("main"), {
+    wish: () => game?.wish() ?? WISH.nothing,
+    arrow: press,
+    steer: way => send(game => game.steer(way)),
+    tap(x, y) {
+        const wish = game?.wish()
+        if (wish === WISH.anyKey) press(ENTER)
+        else if (wish === WISH.choice || wish === WISH.pauseChoice) send(game => game.pointer(...onPicture(x, y), "tap"))
+    },
+})
+const panel = new TouchPanel({
+    pause: () => press(SPACE),
+    confirm: () => press(ENTER),
+    mute: () => press(MUTE),
+    name(text) {
+        send(game => {
+            for (const character of text) game.text(character.codePointAt(0))
+        })
+        press(ENTER)
+    },
+})
+
+// Phones only let music start from a touch, and stop it for calls.
+for (const type of ["pointerup", "click"]) addEventListener(type, () => speakers?.wake())
+
 document.addEventListener("visibilitychange", () => {
+    // A phone's game waits for the player to pick it up again.
+    if (document.hidden && document.body.classList.contains("touch") && game?.wish() === WISH.way) press(SPACE)
     if (speakers) speakers.hidden = document.hidden
 })
 
 try {
     const module = await loadModule()
-    let message = "Press any key to start"
+    let message = invitation("start")
     for (;;) {
         await waitAtGate(message)
         if (!speakers) {
@@ -167,7 +215,7 @@ try {
         game = null
         finished.end()
         speakers.stopAll()
-        message = "Thanks for playing!\nPress any key to play again"
+        message = `Thanks for playing!\n${invitation("play again")}`
     }
 } catch (error) {
     fail(error)

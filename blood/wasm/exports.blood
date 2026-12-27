@@ -56,10 +56,36 @@ pub fn pac_key(handle: u64, code: u32, down: u32) {
 @export("pac_text")
 pub fn pac_text(handle: u64, character: u32) { send(handle, .Text(character)) }
 
-/// The mouse, in pixels of the picture.
+/// The mouse or a finger, in pixels of the picture. `what` is 0 if the mouse moved, 1 if it was
+/// pressed, and 2 for a finger's tap.
 @export("pac_pointer")
-pub fn pac_pointer(handle: u64, x: f64, y: f64, pressed: u32) {
-    send(handle, if pressed != 0 { .MouseDown { x, y } } else { .MouseMove { x, y } })
+pub fn pac_pointer(handle: u64, x: f64, y: f64, what: u32) {
+    send(handle, match what {
+        0 => .MouseMove { x, y },
+        1 => .MouseDown { x, y },
+        _ => .Tap { x, y }
+    })
+}
+
+/// A swipe in a level: 0 up, 1 right, 2 down, 3 left.
+@export("pac_steer")
+pub fn pac_steer(handle: u64, way: u32) {
+    if way < 4 { send(handle, .Steer(pacman.HEADINGS[way.to_u64()])) }
+}
+
+/// What the game waits for: the place of `pacman.Wish`'s name, from 0.
+@export("pac_wish")
+pub fn pac_wish(handle: u64) -> u32 {
+    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return 0 }
+    defer { std.hot.box_put<pacman.Game>(handle, move game) }
+    match game.wish() {
+        .Nothing => 0,
+        .AnyKey => 1,
+        .Choice => 2,
+        .Way => 3,
+        .PauseChoice => 4,
+        .Name => 5
+    }
 }
 
 fn send(handle: u64, event: pacman.Event) {

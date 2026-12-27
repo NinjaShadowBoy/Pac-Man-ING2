@@ -14,6 +14,8 @@ The online version is a rewrite in Blood, with a 3D view. Its source is in [`blo
 | Enter | Select menu option |
 | Space | Pause / resume |
 
+The online version also works on phones and tablets: swipe to move, tap to choose.
+
 Always launch the game from the repo root so it can find `images/`, `sounds/`, `fonts/`, and `data/` via relative paths.
 
 ## Play on Windows

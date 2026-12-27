@@ -41,6 +41,8 @@ pub struct Pac {
     pub target_angle: f64
     /// None until the first arrow key.
     pub moving: Option<Heading>
+    /// Where the last swipe pointed, until Pac-Man goes there.
+    pub wanted: Option<Heading>
     pub cell: Cell
     pub powered: bool
     pub frames: Frames
@@ -63,6 +65,7 @@ pub fn Pac.new(size: f64, level: i32, bites: f64, target_angle: f64, now: i64) -
         angle: 0.0,
         target_angle,
         moving: .None,
+        wanted: .None,
         cell: Cell { i: 0, j: 0 },
         powered: false,
         frames: Frames { since: now },
@@ -77,6 +80,7 @@ pub fn Pac.facing(p: Pac) -> Heading { p.moving ?? Heading.Right }
 pub fn Pac.place(mut p: Pac, grid: Grid, cell: Cell) {
     let at: Rect = grid.rect(cell)
     p.cell = cell
+    p.wanted = .None
     p.x = (at.x + 5.0).to_f64()
     p.y = (at.y + 5.0).to_f64()
 }
@@ -133,8 +137,34 @@ pub fn Grid.centred_y(g: Grid, c: Cell, height: f64) -> f64 {
 const PAC_LONGEST_MOVE: f64 = 0.01
 const FAR_AWAY: f64 = 100_000_000.0
 
+/// Goes where the last swipe pointed if there is a way: back at once, round a corner in the middle of
+/// the cell.
+priv fn Pac.heed_swipe(mut p: Pac, maze: Maze) {
+    let .Some(wanted) = p.wanted else { return }
+    if p.moving is .Some(moving) && wanted != moving && wanted != moving.opposite() {
+        let room: Rect = maze.grid.rect(p.cell)
+        let body: Rect = p.pose.body
+        let across: f64 = (body.x + body.w / 2.0 - room.x - room.w / 2.0).to_f64()
+        let down: f64 = (body.y + body.h / 2.0 - room.y - room.h / 2.0).to_f64()
+        let to_middle: f64 = match moving {
+            .Left => across,
+            .Right => -across,
+            .Up => down,
+            .Down => -down
+        }
+        // With power Pac-Man is larger than the cell, and walls stop it before the middle.
+        let near: f64 = std.f64.max(maze.grid.cell * 0.12, (p.size - maze.grid.cell) / 2.0 + 4.0)
+        if to_middle > near || !maze.links(p.cell).has(wanted) { return }
+    } else if p.moving.is_none() && !maze.links(p.cell).has(wanted) {
+        return
+    }
+    p.moving = .Some(wanted)
+    p.wanted = .None
+}
+
 /// Moves and turns Pac-Man, keeping it between its cell's walls.
 pub fn Pac.walk(mut p: Pac, maze: Maze, now: i64) -> Portals {
+    p.heed_swipe(maze)
     let g: Grid = maze.grid
     let dt: f64 = std.f64.min((now - p.moved_at).to_f64() / 1000.0, PAC_LONGEST_MOVE)
     p.moved_at = now

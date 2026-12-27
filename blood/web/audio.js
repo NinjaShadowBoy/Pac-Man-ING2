@@ -43,6 +43,13 @@ export class Speakers {
         this.#update()
     }
 
+    /** Tries again what the browser did not allow before. To be called when the player touches the page. */
+    wake() {
+        if (this.#isQuiet) return
+        if (this.#context.state !== "running") this.#context.resume()
+        for (const voice of this.#channels.values()) if (voice.isBlocked?.()) voice.resume()
+    }
+
     stopAll() {
         for (const channel of [...this.#channels.keys()]) this.#stop(channel)
     }
@@ -75,10 +82,16 @@ export class Speakers {
     #stream(file, loops) {
         const element = new Audio(`sounds/${file}`)
         element.loop = loops
-        const resume = () => element.play().catch(error => {
-            // Being stopped before it started is not a problem.
-            if (error.name !== "AbortError") console.warn(`Cannot play ${file}:`, error)
-        })
+        let blocked = false
+        const resume = () => {
+            blocked = false
+            element.play().catch(error => {
+                // Being stopped before it started is not a problem.
+                if (error.name === "AbortError") return
+                blocked = error.name === "NotAllowedError"
+                console.warn(`Cannot play ${file}:`, error)
+            })
+        }
         return {
             source: this.#context.createMediaElementSource(element),
             start: () => { if (!this.#isQuiet) resume() },
@@ -89,6 +102,7 @@ export class Speakers {
             },
             pause: () => element.pause(),
             resume,
+            isBlocked: () => blocked,
         }
     }
 

@@ -150,7 +150,7 @@ pub fn Level.step(mut l: Level, mut inbox: Inbox, mut mixer: Mixer, mut icons: [
                 return l.settle(mixer)
             }
             l.drawn_once = true
-            l.read_input(mut inbox)
+            l.read_input(mut inbox, mixer.settings.flat)
             if l.paused.is_none() {
                 l.feed(mut mixer, now)
                 l.bump(mut mixer, now)
@@ -214,40 +214,72 @@ priv fn Level.keep_music(mut l: Level, mut mixer: Mixer) {
     }
 }
 
-priv fn Level.read_input(mut l: Level, mut inbox: Inbox) {
+priv fn Level.read_input(mut l: Level, mut inbox: Inbox, flat: bool) {
     while inbox.next() is .Some(event) {
-        let .KeyDown(key) = event else { continue }
-        let arrow: Option<Heading> = match key {
-            .Up => .Some(.Up),
-            .Right => .Some(.Right),
-            .Down => .Some(.Down),
-            .Left => .Some(.Left),
-            _ => .None
+        match event {
+            .KeyDown(key) => l.press(key),
+            .Steer(way) => if l.paused.is_none() { l.pac.wanted = .Some(way) },
+            .MouseMove { x, y } => l.point(x, y, flat),
+            .MouseDown { x, y } => if l.point(x, y, flat) { l.confirm() },
+            // As in the other menus, the first tap only chooses.
+            .Tap { x, y } => {
+                let before: Option<PauseOption> = l.paused
+                if l.point(x, y, flat) && l.paused == before { l.confirm() }
+            },
+            _ => ()
         }
-        if arrow.is_some() { l.pac.moving = arrow }
-        if l.paused is .Some(option) {
-            match key {
-                .Down => l.paused = .Some(match option {
-                    .Continue => .MainMenu,
-                    .MainMenu => .Settings,
-                    .Settings => .Continue
-                }),
-                .Up => l.paused = .Some(match option {
-                    .Continue => .Settings,
-                    .MainMenu => .Continue,
-                    .Settings => .MainMenu
-                }),
-                .Enter => match option {
-                    .Continue => l.paused = .None,
-                    .MainMenu => l.left = true,
-                    .Settings => l.wants_settings = true
-                },
-                .Space => l.paused = .None,
-                _ => ()
-            }
-        } else if key == .Space {
-            l.paused = .Some(.Continue)
+    }
+}
+
+/// Chooses the entry of the pause menu at a place in the window. False if there is none.
+priv fn Level.point(mut l: Level, x: f64, y: f64, flat: bool) -> bool {
+    if l.paused.is_none() { return false }
+    let hud: Hud = if flat { l.hud } else { l.hud.in_corners() }
+    let option: Option<PauseOption> = hud.pause_option_at(x, y)
+    if option.is_some() { l.paused = option }
+    option.is_some()
+}
+
+/// Does what the chosen entry of the pause menu says.
+priv fn Level.confirm(mut l: Level) {
+    match l.paused {
+        .Some(.Continue) => l.paused = .None,
+        .Some(.MainMenu) => l.left = true,
+        .Some(.Settings) => l.wants_settings = true,
+        .None => ()
+    }
+}
+
+priv fn Level.press(mut l: Level, key: Key) {
+    let arrow: Option<Heading> = match key {
+        .Up => .Some(.Up),
+        .Right => .Some(.Right),
+        .Down => .Some(.Down),
+        .Left => .Some(.Left),
+        _ => .None
+    }
+    if arrow.is_some() {
+        l.pac.moving = arrow
+        l.pac.wanted = .None
+    }
+    if l.paused is .Some(option) {
+        match key {
+            .Down => l.paused = .Some(match option {
+                .Continue => .MainMenu,
+                .MainMenu => .Settings,
+                .Settings => .Continue
+            }),
+            .Up => l.paused = .Some(match option {
+                .Continue => .Settings,
+                .MainMenu => .Continue,
+                .Settings => .MainMenu
+            }),
+            .Enter => l.confirm(),
+            .Space => l.paused = .None,
+            _ => ()
         }
+    } else if key == .Space {
+        l.paused = .Some(.Continue)
     }
 }
 

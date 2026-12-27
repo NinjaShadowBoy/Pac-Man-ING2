@@ -117,6 +117,14 @@ pub fn Menu.read_input(mut m: Menu, mut inbox: Inbox, mut mixer: Mixer) {
                     mixer.play(CLICK)
                 }
             },
+            // Entries are small for a finger: the first tap only chooses one, and the next confirms it.
+            .Tap { x, y } => {
+                if m.option_at(x, y) is .Some(n) {
+                    if n == m.chosen { m.closing = true }
+                    m.chosen = n
+                    mixer.play(CLICK)
+                }
+            },
             _ => ()
         }
     }
