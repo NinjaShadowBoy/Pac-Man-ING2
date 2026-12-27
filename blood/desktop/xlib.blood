@@ -1,0 +1,100 @@
+namespace desktop
+
+@repr(transparent) @derive(Copy)
+struct Display { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+struct Visual { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+struct Context { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+struct Picture { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+struct PictFormat { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+struct XImage { priv raw: u64 }
+
+/// C's `XEvent`, a union of 192 bytes. Which fields it has depends on the kind of event; the methods
+/// below read them at their places on 64-bit Linux.
+@repr(C) @derive(Copy)
+struct XEvent { words: [u64; 24] }
+
+fn XEvent.half(e: XEvent, at: u64) -> i32 { (e.words[at / 8] >> at % 8 * 8 & 0xffffffff).to_u32().to_i32() }
+
+fn XEvent.kind(e: XEvent) -> i32 { e.half(0) }
+
+/// Where the mouse was.
+fn XEvent.place(e: XEvent) -> (i32, i32) { (e.half(64), e.half(68)) }
+
+fn XEvent.modifiers(e: XEvent) -> i32 { e.half(80) }
+
+fn XEvent.button(e: XEvent) -> i32 { e.half(84) }
+
+/// A window's new width and height.
+fn XEvent.size(e: XEvent) -> (i32, i32) { (e.half(56), e.half(60)) }
+
+fn XEvent.message(e: XEvent) -> u64 { e.words[7] }
+
+const KEY_PRESS: i32 = 2
+const KEY_RELEASE: i32 = 3
+const BUTTON_PRESS: i32 = 4
+const MOTION: i32 = 6
+const EXPOSE: i32 = 12
+const CONFIGURE: i32 = 22
+const CLIENT_MESSAGE: i32 = 33
+
+/// What the window wants to hear about: keys, buttons, motion, exposure, and changes of its size.
+const EVENTS: i64 = 1 | 2 | 4 | 64 | 32768 | 131072
+/// Sends a message to the window manager.
+const TO_MANAGER: i64 = 1572864
+
+const Z_PIXMAP: i32 = 2
+const REPLACE: i32 = 0
+const STANDARD_RGB24: i32 = 1
+const SOURCE: i32 = 1
+
+/// A 3 x 3 matrix in 16.16 fixed point.
+@repr(C) @derive(Copy)
+struct XTransform { rows: [i32; 9] }
+
+pub extern service Xlib {
+    fn open(name: Option<std.ffi.CStr>) -> Option<Display> = "XOpenDisplay";
+    fn close(d: Display) -> i32 = "XCloseDisplay";
+    fn connection(d: Display) -> i32 = "XConnectionNumber";
+    fn screen(d: Display) -> i32 = "XDefaultScreen";
+    fn root(d: Display, screen: i32) -> u64 = "XRootWindow";
+    fn visual(d: Display, screen: i32) -> Visual = "XDefaultVisual";
+    fn graphics(d: Display, screen: i32) -> Context = "XDefaultGC";
+    fn screen_width(d: Display, screen: i32) -> i32 = "XDisplayWidth";
+    fn screen_height(d: Display, screen: i32) -> i32 = "XDisplayHeight";
+    fn create_window(d: Display, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, border_colour: u64, colour: u64) -> u64 = "XCreateSimpleWindow";
+    fn destroy_window(d: Display, window: u64) -> i32 = "XDestroyWindow";
+    fn map_window(d: Display, window: u64) -> i32 = "XMapWindow";
+    fn clear_window(d: Display, window: u64) -> i32 = "XClearWindow";
+    fn select_input(d: Display, window: u64, events: i64) -> i32 = "XSelectInput";
+    fn atom(d: Display, name: std.ffi.CStr, only_if_exists: i32) -> u64 = "XInternAtom";
+    fn set_bytes(d: Display, window: u64, property: u64, kind: u64, format: i32, mode: i32, @ptr data: [u8], count: i32) -> i32 = "XChangeProperty";
+    fn set_words(d: Display, window: u64, property: u64, kind: u64, format: i32, mode: i32, @ptr data: [u64], count: i32) -> i32 = "XChangeProperty";
+    fn pending(d: Display) -> i32 = "XPending";
+    fn next_event(d: Display, mut event: XEvent) -> i32 = "XNextEvent";
+    fn send_event(d: Display, window: u64, propagate: i32, mask: i64, mut event: XEvent) -> i32 = "XSendEvent";
+    fn flush(d: Display) -> i32 = "XFlush";
+    fn lookup(mut event: XEvent, @ptr mut text: [u8], room: i32, @ptr mut symbol: [u64], compose: u64) -> i32 = "XLookupString";
+    fn repeat_without_release(d: Display, on: i32, supported: u64) -> i32 = "XkbSetDetectableAutoRepeat";
+    fn create_pixmap(d: Display, near: u64, w: u32, h: u32, depth: u32) -> u64 = "XCreatePixmap";
+    fn create_context(d: Display, drawable: u64, mask: u64, values: u64) -> Context = "XCreateGC";
+    fn create_image(d: Display, visual: Visual, depth: u32, format: i32, offset: i32, @ptr data: [u8], w: u32, h: u32, pad: i32, row_bytes: i32) -> Option<XImage> = "XCreateImage";
+    fn put_image(d: Display, to: u64, context: Context, image: XImage, sx: i32, sy: i32, x: i32, y: i32, w: u32, h: u32) -> i32 = "XPutImage";
+    /// Frees only the description of an image, not its pixels.
+    fn free_image(image: XImage) -> i32 = "XFree";
+    fn visual_format(d: Display, visual: Visual) -> Option<PictFormat> = "XRenderFindVisualFormat";
+    fn standard_format(d: Display, which: i32) -> Option<PictFormat> = "XRenderFindStandardFormat";
+    fn create_picture(d: Display, drawable: u64, format: PictFormat, mask: u64, values: u64) -> Picture = "XRenderCreatePicture";
+    fn set_filter(d: Display, picture: Picture, name: std.ffi.CStr, values: u64, count: i32) = "XRenderSetPictureFilter";
+    fn set_transform(d: Display, picture: Picture, mut transform: XTransform) = "XRenderSetPictureTransform";
+    fn composite(d: Display, op: i32, from: Picture, mask: u64, to: Picture, sx: i32, sy: i32, mx: i32, my: i32, x: i32, y: i32, w: u32, h: u32) = "XRenderComposite";
+}

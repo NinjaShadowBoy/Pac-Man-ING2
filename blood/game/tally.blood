@@ -1,0 +1,97 @@
+namespace pacman
+
+/// The box on top of the last level's picture in which points are counted.
+const TALLY_BOX: Rect = Rect { x: 500.0, y: 400.0, w: 600.0, h: 200.0 }
+const COIN_MS: i64 = 80
+
+@derive(Copy, Eq)
+enum TallyPhase {
+    /// Counting up to the score.
+    Score
+    /// Showing the bonus factor.
+    Factor
+    /// Counting on to the score times the factor.
+    Total
+    /// Done; the next thing the player does goes on.
+    Waiting
+}
+
+/// The count of points at the end of a game. The total is only for show: the records keep the score.
+@derive(Copy)
+pub struct Tally {
+    priv phase: TallyPhase
+    priv score: f32
+    priv factor: f32
+    priv shown: f32
+    priv step: f32
+    priv patience: i64
+    priv coin_at: i64
+    priv coin_every: i64
+}
+
+pub fn Tally.new(score: i64, levels_cleared: i32, mut mixer: Mixer, now: i64) -> Tally {
+    mixer.play(COIN)
+    Tally {
+        phase: .Score,
+        score: score.to_f32(),
+        factor: (1.0 + levels_cleared.to_f64() * 0.1).to_f32(),
+        shown: 0.0,
+        step: 5.0,
+        patience: 500,
+        coin_at: now,
+        coin_every: COIN_MS
+    }
+}
+
+/// Counts on. Returns none when the player has seen enough.
+pub fn Tally.step(mut t: Tally, mut inbox: Inbox, mut mixer: Mixer, now: i64) -> Option<Pace> {
+    match t.phase {
+        .Factor => {
+            t.phase = .Total
+            return .Some(.Frame(FRAME_MS + t.patience))
+        },
+        .Waiting => return if inbox.next().is_some() { .None } else { .Some(.Hold(FRAME_MS)) },
+        _ => ()
+    }
+    t.shown += t.step
+    if now - t.coin_at > t.coin_every {
+        mixer.play(COIN)
+        t.coin_at = now
+    }
+    // Every key makes the count faster.
+    while inbox.next() is .Some(event) {
+        if event is .KeyDown(_) {
+            t.step += 5.0
+            if t.phase == .Score { t.patience = std.num.max(t.patience - 100, 0) } else { t.coin_every -= 10 }
+        }
+    }
+    if t.phase == .Score {
+        if t.shown < t.score { return .Some(.Frame(FRAME_MS)) }
+        t.shown = t.score
+        t.phase = .Factor
+        return .Some(.Frame(FRAME_MS + 300))
+    }
+    if t.shown < t.score * t.factor { return .Some(.Frame(FRAME_MS)) }
+    t.shown = t.score * t.factor
+    t.phase = .Waiting
+    .Some(.Frame(FRAME_MS + 1500))
+}
+
+/// Draws over the last level's picture.
+pub fn draw_tally(mut c: Canvas, fonts: Fonts, t: Tally) {
+    let digit: Size = fonts.measure(.Joystix60, "0")
+    let label: Point = Point { x: 504, y: 404 }
+    let digits_x: i32 = label.x + fonts.measure(.Joystix50, "Score: ").w
+    c.fill(TALLY_BOX, BLACK)
+    c.text(fonts, .Joystix50, "Score: ", label, WHITE)
+    let counting: bool = t.phase == .Score || t.phase == .Factor
+    let first: f32 = if counting { t.shown } else { t.score }
+    c.number(fonts, .Joystix60, first.to_i64(), Point { x: digits_x, y: label.y })
+    if counting { return }
+    let factor: Point = Point { x: (500.0 + digit.w.to_f64() * 3.5).to_i32(), y: (400.0 + digit.h.to_f64() * 0.8).to_i32() }
+    c.text(fonts, .Joystix50, "x${std.text.fmt_f64_fixed(t.factor.to_f64(), 1)}", factor, WHITE)
+    // The total only appears once it is being counted.
+    if t.shown == t.score && t.phase == .Total { return }
+    let total: Point = Point { x: digits_x, y: (label.y.to_f64() + digit.h.to_f64() * 1.25).to_i32() }
+    c.number(fonts, .Joystix60, t.shown.to_i64(), total)
+}

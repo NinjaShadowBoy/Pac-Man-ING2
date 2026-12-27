@@ -1,0 +1,144 @@
+namespace pacman
+
+const NIGHT: Colour = Colour { r: 0, g: 0, b: 30 }
+const CHOSEN: Colour = Colour { r: 255, g: 240, b: 0 }
+const IDLE: Colour = Colour { r: 50, g: 50, b: 100 }
+
+/// The pause after each frame of a menu.
+const MENU_FRAME_MS: i64 = 50
+
+@derive(Copy)
+struct Look {
+    title: Face
+    chosen: Face
+    idle: Face
+    at: Point
+    indent: i32
+}
+
+const MAIN_LOOK: Look = Look { title: .Crackman100, chosen: .Crackman50, idle: .Outline50, at: Point { x: 20, y: 25 }, indent: 100 }
+const SUB_LOOK: Look = Look { title: .Crackman70, chosen: .Crackman35, idle: .Outline35, at: Point { x: 140, y: 50 }, indent: 20 }
+
+@derive(Copy, Eq)
+struct Box2 {
+    at: Point
+    size: Size
+}
+
+fn Box2.holds(b: Box2, x: f64, y: f64) -> bool {
+    let left: f64 = b.at.x.to_f64()
+    let top: f64 = b.at.y.to_f64()
+    x >= left && x < left + b.size.w.to_f64() && y >= top && y < top + b.size.h.to_f64()
+}
+
+/// A title and a list of options. The last option leaves the menu.
+pub struct Menu {
+    priv title: str
+    priv options: Vec<str>
+    priv boxes: Vec<Box2>
+    priv look: Look
+    pub chosen: u64
+    pub closing: bool
+}
+
+/// How far apart columns are when a menu has more options than fit below each other.
+const COLUMN_WIDTH: i32 = 260
+const SCREEN_HEIGHT: i32 = 1000
+
+priv fn Menu.new(title: str, move options: Vec<str>, look: Look, fonts: Fonts) -> Menu {
+    let top: i32 = look.at.y + fonts.measure(look.title, title).h * 2
+    let boxes: Vec<Box2> = []
+    let column: i32 = 0
+    let row: i32 = 0
+    for option in options {
+        let size: Size = fonts.measure(look.idle, option)
+        if top + (row + 1) * size.h > SCREEN_HEIGHT {
+            column += 1
+            row = 0
+        }
+        let at: Point = Point { x: look.at.x + look.indent + column * COLUMN_WIDTH, y: top + row * size.h }
+        boxes.push(Box2 { at, size })
+        row += 1
+    }
+    Menu { title: title.clone(), options: move options, boxes: move boxes, look, chosen: 0, closing: false }
+}
+
+/// The entries of the main menu that let its music play on.
+pub const MAIN_VIEW: u64 = 3
+pub const MAIN_SETTINGS: u64 = 6
+
+pub fn Menu.main(chosen: u64, in_3d: bool, fonts: Fonts) -> Menu {
+    let view: str = if in_3d { "3D: On" } else { "3D: Off" }
+    let menu: Menu = Menu.new("!? PAC MAN ?!", [
+        "Classic", "Random Maze", "Crazy Maze!?", view, "Leader Boards", "Credits", "Settings", "Quit"
+    ], MAIN_LOOK, fonts)
+    menu.chosen = chosen
+    menu
+}
+
+pub fn Menu.levels(mode: Mode, unlocked: i32, fonts: Fonts) -> Menu {
+    let title: str = match mode {
+        .Classic => "Classic",
+        .Random => "Random Maze",
+        .Crazy => "CRaZyNeSs"
+    }
+    let options: Vec<str> = []
+    for n in 0..unlocked { options.push("Level ${n + 1}") }
+    options.push("Back")
+    Menu.new(title, move options, SUB_LOOK, fonts)
+}
+
+pub fn Menu.is_last_chosen(m: Menu) -> bool { m.chosen == m.options.len() - 1 }
+
+/// Handles what the player did since the last frame. Every key makes the menu click.
+pub fn Menu.read_input(mut m: Menu, mut inbox: Inbox, mut mixer: Mixer) {
+    let last: u64 = m.options.len() - 1
+    while inbox.next() is .Some(event) {
+        match event {
+            .KeyDown(key) => {
+                match key {
+                    .Down => m.chosen = if m.chosen == last { 0 } else { m.chosen + 1 },
+                    .Up => m.chosen = if m.chosen == 0 { last } else { m.chosen - 1 },
+                    .Enter => m.closing = true,
+                    _ => ()
+                }
+                mixer.play(CLICK)
+            },
+            .MouseMove { x, y } => {
+                if m.option_at(x, y) is .Some(n) && n != m.chosen {
+                    m.chosen = n
+                    mixer.play(CLICK)
+                }
+            },
+            .MouseDown { x, y } => {
+                if m.option_at(x, y) is .Some(n) {
+                    m.chosen = n
+                    m.closing = true
+                    mixer.play(CLICK)
+                }
+            },
+            _ => ()
+        }
+    }
+}
+
+priv fn Menu.option_at(m: Menu, x: f64, y: f64) -> Option<u64> {
+    let (lx, ly): (f64, f64) = to_logical(x, y)
+    for n in 0..m.boxes.len() {
+        if m.boxes[n].holds(lx, ly) { return .Some(n) }
+    }
+    .None
+}
+
+pub fn draw_menu(mut c: Canvas, fonts: Fonts, m: Menu) {
+    c.clear(NIGHT)
+    c.text(fonts, m.look.title, m.title, m.look.at, CHOSEN)
+    for n in 0..m.options.len() {
+        let at: Point = m.boxes[n].at
+        if n == m.chosen {
+            c.text(fonts, m.look.chosen, m.options[n], Point { x: at.x + 20, y: at.y }, CHOSEN)
+        } else {
+            c.text(fonts, m.look.idle, m.options[n], at, IDLE)
+        }
+    }
+}

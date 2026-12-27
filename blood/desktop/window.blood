@@ -1,0 +1,270 @@
+namespace desktop
+
+const WIDTH: i32 = 1280
+const HEIGHT: i32 = 720
+/// The room a desktop needs for a window's title bar and its own panel.
+const DESKTOP_ROOM: i32 = 90
+/// A picture that would grow by less than this keeps its own size, which is sharper.
+const LEAST_GROWTH: f64 = 1.25
+
+@derive(Copy)
+pub enum WindowEvent {
+    Game(pacman.Event)
+    Close
+}
+
+struct NoWindow {
+    why: str
+}
+
+/// The game's window.
+pub struct Window {
+    display: Display
+    id: u64
+    manager: Manager
+    pixmap: u64
+    graphics: Context
+    /// The pixmap and the window, as XRender knows them.
+    picture: Picture
+    screen: Picture
+    visual: Visual
+    w: i32
+    h: i32
+    /// Blue, green, red and an unused byte for each pixel.
+    pixels: Vec<u8>
+    /// Whether the picture has to be shown again, and whether what is around it does too.
+    stale: bool
+    uncovered: bool
+    mute_is_down: bool
+}
+
+/// Names the window manager knows.
+@derive(Copy)
+struct Manager {
+    root: u64
+    protocols: u64
+    close: u64
+    state: u64
+    fullscreen: u64
+}
+
+const ATOM: u64 = 4
+const CARDINAL: u64 = 6
+const STRING: u64 = 31
+
+pub fn Window.open(icon: Option<image.Image>) -> Window needs { Xlib } fails { NoWindow } {
+    let .Some(d) = Xlib.open(.None) else { fail NoWindow { why: "there is no X11 or XWayland display" } }
+    let number: i32 = Xlib.screen(d)
+    let root: u64 = Xlib.root(d, number)
+    let visual: Visual = Xlib.visual(d, number)
+    let .Some(screen_format) = Xlib.visual_format(d, visual) else { fail NoWindow { why: "the display has no XRender" } }
+    let .Some(format) = Xlib.standard_format(d, STANDARD_RGB24) else { fail NoWindow { why: "the display has no XRender" } }
+    let id: u64 = Xlib.create_window(d, root, 0, 0, WIDTH.to_u32(), HEIGHT.to_u32(), 0, 0, 0)
+    let manager: Manager = Manager {
+        root,
+        protocols: Xlib.atom(d, c"WM_PROTOCOLS", 0),
+        close: Xlib.atom(d, c"WM_DELETE_WINDOW", 0),
+        state: Xlib.atom(d, c"_NET_WM_STATE", 0),
+        fullscreen: Xlib.atom(d, c"_NET_WM_STATE_FULLSCREEN", 0)
+    }
+    let title: Vec<u8> = std.bytes.of_str("!? PAC MAN ?!")
+    Xlib.set_bytes(d, id, Xlib.atom(d, c"WM_NAME", 0), STRING, 8, REPLACE, title, title.len().to_i32())
+    let class: Vec<u8> = std.bytes.of_str("pac-man\0pac-man\0")
+    Xlib.set_bytes(d, id, Xlib.atom(d, c"WM_CLASS", 0), STRING, 8, REPLACE, class, class.len().to_i32())
+    Xlib.set_words(d, id, manager.protocols, ATOM, 32, REPLACE, [manager.close], 1)
+    if icon is .Some(picture) {
+        let words: Vec<u64> = icon_words(picture)
+        Xlib.set_words(d, id, Xlib.atom(d, c"_NET_WM_ICON", 0), CARDINAL, 32, REPLACE, words, words.len().to_i32())
+    }
+    if Xlib.screen_width(d, number) < WIDTH || Xlib.screen_height(d, number) < HEIGHT + DESKTOP_ROOM {
+        Xlib.set_words(d, id, manager.state, ATOM, 32, REPLACE, [manager.fullscreen], 1)
+    }
+    Xlib.select_input(d, id, EVENTS)
+    Xlib.repeat_without_release(d, 1, 0)
+    Xlib.map_window(d, id)
+    let pixmap: u64 = Xlib.create_pixmap(d, id, WIDTH.to_u32(), HEIGHT.to_u32(), 24)
+    Window {
+        display: d,
+        id,
+        manager,
+        pixmap,
+        graphics: Xlib.create_context(d, pixmap, 0, 0),
+        picture: Xlib.create_picture(d, pixmap, format, 0, 0),
+        screen: Xlib.create_picture(d, id, screen_format, 0, 0),
+        visual,
+        w: WIDTH,
+        h: HEIGHT,
+        pixels: Vec.filled((WIDTH * HEIGHT * 4).to_u64(), 0),
+        stale: false,
+        uncovered: false,
+        mute_is_down: false
+    }
+}
+
+/// An icon as window managers want it: its size, then a word of alpha, red, green and blue a pixel.
+fn icon_words(picture: image.Image) -> Vec<u64> {
+    let words: Vec<u64> = [picture.w.to_u64(), picture.h.to_u64()]
+    for i in 0..picture.pixels.len() / 4 {
+        let p: u64 = std.bytes.load_u32_le(picture.pixels, i * 4).to_u64()
+        words.push(p & 0xff00ff00 | (p & 0xff) << 16 | p >> 16 & 0xff)
+    }
+    words
+}
+
+pub fn Window.close(w: Window) needs { Xlib } {
+    Xlib.destroy_window(w.display, w.id)
+    let _ = Xlib.close(w.display)
+}
+
+/// The next thing that happened, if anything did.
+pub fn Window.poll(mut w: Window, mut out: Vec<WindowEvent>) needs { Xlib } {
+    while Xlib.pending(w.display) > 0 {
+        let e: XEvent = XEvent { words: [0; 24] }
+        Xlib.next_event(w.display, mut e)
+        match e.kind() {
+            KEY_PRESS => w.key_down(e, mut out),
+            KEY_RELEASE => {
+                let (symbol, _): (u64, Option<u32>) = read_key(e)
+                if key_of(symbol) == .Mute { w.mute_is_down = false }
+                out.push(.Game(.KeyUp(key_of(symbol))))
+            },
+            MOTION => {
+                let (x, y): (f64, f64) = w.to_picture(e.place())
+                out.push(.Game(.MouseMove { x, y }))
+            },
+            BUTTON_PRESS => {
+                let (x, y): (f64, f64) = w.to_picture(e.place())
+                // The wheel counts as buttons 4 to 7.
+                if e.button() <= 3 { out.push(.Game(.MouseDown { x, y })) }
+            },
+            CONFIGURE => {
+                let (width, height): (i32, i32) = e.size()
+                if width != w.w || height != w.h {
+                    w.w = width
+                    w.h = height
+                    w.uncovered = true
+                }
+            },
+            EXPOSE => w.stale = true,
+            CLIENT_MESSAGE => if e.message() == w.manager.close { out.push(.Close) },
+            _ => ()
+        }
+    }
+}
+
+priv fn Window.key_down(mut w: Window, e: XEvent, mut out: Vec<WindowEvent>) needs { Xlib } {
+    let (symbol, character): (u64, Option<u32>) = read_key(e)
+    if symbol == F11 {
+        w.toggle_fullscreen()
+        return
+    }
+    let key: pacman.Key = key_of(symbol)
+    let repeats: bool = key == .Mute && w.mute_is_down
+    if key == .Mute { w.mute_is_down = true }
+    if !repeats { out.push(.Game(.KeyDown(key))) }
+    if character is .Some(c) { out.push(.Game(.Text(c))) }
+}
+
+const F11: u64 = 0xffc8
+const CONTROL_OR_ALT: i32 = 4 | 8
+
+/// What a key means in the player's layout, and the character it types, if any.
+fn read_key(e: XEvent) -> (u64, Option<u32>) needs { Xlib } {
+    let event: XEvent = e
+    let text: [u8; 8] = [0; 8]
+    let symbol: [u64; 1] = [0]
+    let count: i32 = Xlib.lookup(mut event, mut text, 8, mut symbol, 0)
+    let types: bool = count == 1 && text[0] >= 32 && text[0] != 127 && e.modifiers() & CONTROL_OR_ALT == 0
+    // It comes as Latin-1, whose codes are Unicode's.
+    (symbol[0], if types { .Some(text[0].to_u32()) } else { .None })
+}
+
+fn key_of(symbol: u64) -> pacman.Key {
+    match symbol {
+        0xff52 | 0xff97 => .Up,
+        0xff53 | 0xff98 => .Right,
+        0xff54 | 0xff99 => .Down,
+        0xff51 | 0xff96 => .Left,
+        0xff0d | 0xff8d => .Enter,
+        0x20 => .Space,
+        0xff08 => .Backspace,
+        0xff1b => .Escape,
+        0x6d | 0x4d => .Mute,
+        _ => .Other
+    }
+}
+
+priv fn Window.toggle_fullscreen(mut w: Window) needs { Xlib } {
+    let toggle: u64 = 2
+    let e: XEvent = XEvent { words: [0; 24] }
+    e.words[0] = CLIENT_MESSAGE.to_u64()
+    e.words[4] = w.id
+    e.words[5] = w.manager.state
+    e.words[6] = 32
+    e.words[7] = toggle
+    e.words[8] = w.manager.fullscreen
+    let _ = Xlib.send_event(w.display, w.manager.root, 0, TO_MANAGER, mut e)
+}
+
+/// Where the picture is in the window, and how much larger than itself.
+@derive(Copy, Eq, Show)
+struct Fit {
+    x: i32
+    y: i32
+    scale: f64
+}
+
+/// As large as fits, in the middle.
+fn fit(w: i32, h: i32) -> Fit {
+    let largest: f64 = std.num.min(w.to_f64() / WIDTH.to_f64(), h.to_f64() / HEIGHT.to_f64())
+    let scale: f64 = if largest >= 1.0 && largest < LEAST_GROWTH { 1.0 } else { std.num.max(largest, 0.05) }
+    Fit { x: (w - scaled(WIDTH, scale)) / 2, y: (h - scaled(HEIGHT, scale)) / 2, scale }
+}
+
+fn scaled(length: i32, scale: f64) -> i32 { (length.to_f64() * scale + 0.5).to_i32() }
+
+priv fn Window.to_picture(w: Window, at: (i32, i32)) -> (f64, f64) {
+    let f: Fit = fit(w.w, w.h)
+    ((at.0 - f.x).to_f64() / f.scale, (at.1 - f.y).to_f64() / f.scale)
+}
+
+/// Takes a new picture of red, green, blue and alpha.
+pub fn Window.show(mut w: Window, picture: [u8]) {
+    for i in 0..picture.len() / 4 {
+        let p: u32 = std.bytes.load_u32_le(picture, i * 4)
+        std.bytes.store_u32_le_slice(mut w.pixels, i * 4, p & 0xff00ff00 | (p & 0xff) << 16 | p >> 16 & 0xff)
+    }
+    w.stale = true
+}
+
+/// Brings the screen up to date.
+pub fn Window.refresh(mut w: Window) needs { Xlib } {
+    if !w.stale && !w.uncovered { return }
+    let d: Display = w.display
+    let (width, height): (u32, u32) = (WIDTH.to_u32(), HEIGHT.to_u32())
+    let .Some(picture) = Xlib.create_image(d, w.visual, 24, Z_PIXMAP, 0, w.pixels, width, height, 32, WIDTH * 4) else { return }
+    Xlib.put_image(d, w.pixmap, w.graphics, picture, 0, 0, 0, 0, width, height)
+    Xlib.free_image(picture)
+    let f: Fit = fit(w.w, w.h)
+    if w.uncovered {
+        Xlib.clear_window(d, w.id)
+        let step: i32 = (65536.0 / f.scale + 0.5).to_i32()
+        let transform: XTransform = XTransform { rows: [step, 0, 0, 0, step, 0, 0, 0, 65536] }
+        Xlib.set_transform(d, w.picture, mut transform)
+        Xlib.set_filter(d, w.picture, if f.scale == 1.0 { c"nearest" } else { c"bilinear" }, 0, 0)
+    }
+    Xlib.composite(d, SOURCE, w.picture, 0, w.screen, 0, 0, 0, 0, f.x, f.y, scaled(WIDTH, f.scale).to_u32(), scaled(HEIGHT, f.scale).to_u32())
+    Xlib.flush(d)
+    w.stale = false
+    w.uncovered = false
+}
+
+/// The descriptor that has something to read when the player does something.
+pub fn Window.connection(w: Window) -> i32 needs { Xlib } { Xlib.connection(w.display) }
+
+test "the picture is shown whole, in the middle, and at its own size where it nearly fits" {
+    assert fit(1280, 720) == Fit { x: 0, y: 0, scale: 1.0 }
+    assert fit(1366, 768) == Fit { x: 43, y: 24, scale: 1.0 }
+    assert fit(1920, 1080) == Fit { x: 0, y: 0, scale: 1.5 }
+    assert fit(640, 480) == Fit { x: 0, y: 60, scale: 0.5 }
+}

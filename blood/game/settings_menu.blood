@@ -1,0 +1,222 @@
+namespace pacman
+
+@derive(Copy, Eq)
+enum Row {
+    Master
+    Music
+    Effects
+    Sound
+    LevelMusic
+    MenuMusic
+    View
+    Back
+}
+
+const ROWS: [Row; 8] = [.Master, .Music, .Effects, .Sound, .LevelMusic, .MenuMusic, .View, .Back]
+
+fn Row.name(r: Row) -> str {
+    match r {
+        .Master => "Volume",
+        .Music => "Music",
+        .Effects => "Effects",
+        .Sound => "Sound",
+        .LevelMusic => "Level music",
+        .MenuMusic => "Menu music",
+        .View => "View",
+        .Back => "Back"
+    }
+}
+
+const ROW_TOP: i32 = 230
+const ROW_HEIGHT: i32 = 75
+const NAME_X: i32 = 160
+const VALUE_X: i32 = 620
+const BAR_WIDTH: i32 = 400
+const BAR_HEIGHT: i32 = 36
+/// The whole width in which a click changes a value.
+const VALUE_WIDTH: i32 = 700
+
+/// The screen for sound, music and the view. It opens from the main menu, or from a paused level, which it
+/// then holds on to.
+pub struct SettingsMenu {
+    pub paused_level: Option<Level>
+    pub closing: bool
+    priv chosen: u64
+}
+
+pub fn SettingsMenu.new(move paused_level: Option<Level>) -> SettingsMenu {
+    SettingsMenu { paused_level: move paused_level, closing: false, chosen: 0 }
+}
+
+/// Tells the level behind the menu that the death sound ended. Returns how long the game stands still.
+pub fn SettingsMenu.level_after_death(mut m: SettingsMenu, mut mixer: Mixer) -> Option<i64> {
+    match move std.mem.take(mut m.paused_level) {
+        .Some(level) => {
+            let pause: i64 = level.after_death(mut mixer)
+            m.paused_level = .Some(move level)
+            .Some(pause)
+        },
+        .None => .None
+    }
+}
+
+/// Handles the player's input. True if it changed a setting.
+pub fn SettingsMenu.read_input(mut m: SettingsMenu, mut inbox: Inbox, mut mixer: Mixer) -> bool {
+    let before: Settings = mixer.settings
+    let last: u64 = ROWS.len() - 1
+    while inbox.next() is .Some(event) {
+        match event {
+            .KeyDown(key) => {
+                match key {
+                    .Down => m.chosen = if m.chosen == last { 0 } else { m.chosen + 1 },
+                    .Up => m.chosen = if m.chosen == 0 { last } else { m.chosen - 1 },
+                    .Left => m.change(mut mixer, -1),
+                    .Right => m.change(mut mixer, 1),
+                    .Enter => if ROWS[m.chosen] == .Back { m.closing = true } else { m.change(mut mixer, 1) },
+                    .Escape => m.closing = true,
+                    _ => ()
+                }
+                mixer.play(CLICK)
+            },
+            .MouseMove { x, y } => {
+                if row_at(x, y) is .Some(n) && n != m.chosen {
+                    m.chosen = n
+                    mixer.play(CLICK)
+                }
+            },
+            .MouseDown { x, y } => {
+                if row_at(x, y) is .Some(n) {
+                    m.chosen = n
+                    m.click(mut mixer, to_logical(x, y).0)
+                    mixer.play(CLICK)
+                }
+            },
+            _ => ()
+        }
+    }
+    m.tune(mut mixer)
+    mixer.settings != before
+}
+
+fn row_at(x: f64, y: f64) -> Option<u64> {
+    let (lx, ly): (f64, f64) = to_logical(x, y)
+    let width: i32 = VALUE_X + VALUE_WIDTH - NAME_X
+    for n in 0..ROWS.len() {
+        let at: Point = Point { x: NAME_X, y: ROW_TOP + n.to_i32() * ROW_HEIGHT }
+        if (Box2 { at, size: Size { w: width, h: ROW_HEIGHT } }).holds(lx, ly) { return .Some(n) }
+    }
+    .None
+}
+
+/// A click on a bar sets it; on another value, the left half goes back and the right half forward.
+priv fn SettingsMenu.click(mut m: SettingsMenu, mut mixer: Mixer, x: f64) {
+    let row: Row = ROWS[m.chosen]
+    if row == .Back {
+        m.closing = true
+        return
+    }
+    let along: f64 = x - VALUE_X.to_f64()
+    if along < 0.0 { return }
+    if volume_of(mixer.settings, row).is_some() {
+        let step: f64 = std.f64.round(along / BAR_WIDTH.to_f64() * 10.0)
+        mixer.change_settings(with_volume(mixer.settings, row, step.to_i32() * VOLUME_STEP))
+    } else {
+        m.change(mut mixer, if along < VALUE_WIDTH.to_f64() / 2.0 { -1 } else { 1 })
+    }
+}
+
+fn volume_of(s: Settings, row: Row) -> Option<i32> {
+    match row {
+        .Master => .Some(s.master),
+        .Music => .Some(s.music),
+        .Effects => .Some(s.effects),
+        _ => .None
+    }
+}
+
+fn with_volume(s: Settings, row: Row, volume: i32) -> Settings {
+    let v: i32 = std.num.clamp(volume, 0, 100)
+    match row {
+        .Master => Settings { master: v, ..s },
+        .Music => Settings { music: v, ..s },
+        .Effects => Settings { effects: v, ..s },
+        _ => s
+    }
+}
+
+/// One step through the tracks, round the ends.
+fn next_track(track: u64, by: i32) -> u64 { ((track.to_i32() + by + TRACKS.to_i32()) % TRACKS.to_i32()).to_u64() }
+
+priv fn SettingsMenu.change(m: SettingsMenu, mut mixer: Mixer, by: i32) {
+    let s: Settings = mixer.settings
+    let row: Row = ROWS[m.chosen]
+    let new: Settings = match row {
+        .Master | .Music | .Effects => with_volume(s, row, (volume_of(s, row) ?? 0) + by * VOLUME_STEP),
+        .Sound => Settings { muted: !s.muted, ..s },
+        .LevelMusic => {
+            // "Each its own" comes before the first track.
+            let level_track: Option<u64> = match s.level_track {
+                .None => .Some(if by > 0 { 0 } else { TRACKS - 1 }),
+                .Some(t) if t == 0 && by < 0 => .None,
+                .Some(t) if t == TRACKS - 1 && by > 0 => .None,
+                .Some(t) => .Some(next_track(t, by))
+            }
+            Settings { level_track, ..s }
+        },
+        .MenuMusic => Settings { menu_track: next_track(s.menu_track, by), ..s },
+        .View => Settings { flat: !s.flat, ..s },
+        .Back => s
+    }
+    mixer.change_settings(new)
+}
+
+/// Keeps the right music playing: the level's in a level, and in the main menu its own, or the
+/// levels' while that is being chosen.
+priv fn SettingsMenu.tune(m: SettingsMenu, mut mixer: Mixer) {
+    let s: Settings = mixer.settings
+    if m.paused_level is .Some(level) {
+        if !mixer.is_playing(BEGIN) { retune(mut mixer, stage_channel(level.number), s.track_for(level.number)) }
+    } else {
+        let choosing: bool = ROWS[m.chosen] == .LevelMusic && !m.closing
+        retune(mut mixer, MENU, if choosing { s.track_for(0) } else { s.menu_track })
+    }
+}
+
+/// Switches a channel to a track unless it is already playing it.
+fn retune(mut mixer: Mixer, channel: u64, track: u64) {
+    if mixer.track(channel) != .Some(track) { mixer.play_track(channel, track, 0) }
+}
+
+pub fn draw_settings(mut c: Canvas, fonts: Fonts, m: SettingsMenu, s: Settings) {
+    c.clear(NIGHT)
+    c.text(fonts, SUB_LOOK.title, "Settings", SUB_LOOK.at, CHOSEN)
+    for n in 0..ROWS.len() {
+        let row: Row = ROWS[n]
+        let y: i32 = ROW_TOP + n.to_i32() * ROW_HEIGHT
+        let on: bool = n == m.chosen
+        let colour: Colour = if on { CHOSEN } else { IDLE }
+        let x: i32 = if on { NAME_X + 20 } else { NAME_X }
+        c.text(fonts, if on { SUB_LOOK.chosen } else { SUB_LOOK.idle }, row.name(), Point { x, y }, colour)
+        let value: Point = Point { x: VALUE_X, y: y + 3 }
+        if volume_of(s, row) is .Some(volume) {
+            draw_bar(mut c, value, volume, if s.muted { IDLE } else { colour })
+            c.text(fonts, .Joystix30, "$volume%", Point { x: VALUE_X + BAR_WIDTH + 30, y: value.y }, colour)
+        } else if row != .Back {
+            let text: str = match row {
+                .Sound => if s.muted { "Off" } else { "On" },
+                .View => if s.flat { "2D" } else { "3D" },
+                .LevelMusic => if s.level_track is .Some(t) { SOUNDS[t].title } else { "Each its own" },
+                _ => SOUNDS[s.menu_track].title
+            }
+            c.text(fonts, .Joystix30, "< $text >", value, colour)
+        }
+    }
+}
+
+fn draw_bar(mut c: Canvas, at: Point, volume: i32, colour: Colour) {
+    let frame: Rect = Rect { x: at.x.to_f32(), y: at.y.to_f32(), w: BAR_WIDTH.to_f32(), h: BAR_HEIGHT.to_f32() }
+    c.fill(frame, colour)
+    c.fill(Rect { x: frame.x + 3.0, y: frame.y + 3.0, w: frame.w - 6.0, h: frame.h - 6.0 }, NIGHT)
+    let full: f32 = frame.w - 12.0
+    c.fill(Rect { x: frame.x + 6.0, y: frame.y + 6.0, w: full * volume.to_f32() / 100.0, h: frame.h - 12.0 }, colour)
+}

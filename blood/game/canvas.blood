@@ -1,0 +1,348 @@
+namespace pacman
+
+/// The window the original opened, in pixels.
+pub const WIDTH: u64 = 1280
+pub const HEIGHT: u64 = 720
+pub const FRAME_BYTES: u64 = WIDTH * HEIGHT * 4
+
+/// The game thinks in 1400 x 1000 logical units. Scaled to the window's height that leaves a bar of
+/// 136 pixels on each side, where nothing is drawn.
+const SCALE: f32 = 0.72
+const LEFT_BAR: i32 = 136
+const VIEW_WIDTH: i32 = 1008
+const VIEW_HEIGHT: i32 = 720
+
+@derive(Copy, Eq, Show)
+pub struct Colour {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub const BLACK: Colour = Colour { r: 0, g: 0, b: 0 }
+pub const WHITE: Colour = Colour { r: 255, g: 255, b: 255 }
+pub const YELLOW: Colour = Colour { r: 255, g: 255, b: 0 }
+
+/// Turns a position in the window into logical units.
+pub fn to_logical(x: f64, y: f64) -> (f64, f64) { ((x - LEFT_BAR.to_f64()) / 0.72, y / 0.72) }
+
+/// And back.
+fn from_logical(x: f64, y: f64) -> (f64, f64) { (x * 0.72 + LEFT_BAR.to_f64(), y * 0.72) }
+
+/// The window's pixels, as RGBA bytes. Everything is drawn here the way SDL's renderer did it with
+/// nearest-pixel scaling, so that the picture is the same on every machine.
+pub struct Canvas {
+    pub pixels: Vec<u8>
+    /// The columns that may be drawn on, counted from the end of the left bar.
+    priv columns: Span
+    priv rows: Span
+}
+
+const VIEW_COLUMNS: Span = Span { from: 0, to: VIEW_WIDTH }
+const VIEW_ROWS: Span = Span { from: 0, to: VIEW_HEIGHT }
+
+/// Lets the bars at the sides be drawn on too, or no longer.
+pub fn Canvas.use_whole_width(mut c: Canvas, whole: bool) {
+    c.columns = if whole { Span { from: -LEFT_BAR, to: WIDTH.to_i32() - LEFT_BAR } } else { VIEW_COLUMNS }
+}
+
+pub fn Canvas.new() -> Canvas {
+    let canvas: Canvas = Canvas { pixels: Vec.zeroed_u8(FRAME_BYTES), columns: VIEW_COLUMNS, rows: VIEW_ROWS }
+    canvas.clear(BLACK)
+    canvas
+}
+
+/// Fills the whole window, bars included.
+pub fn Canvas.clear(mut c: Canvas, colour: Colour) {
+    for x in 0..WIDTH { c.put(x * 4, colour) }
+    for y in 1..HEIGHT { c.pixels.copy_within(y * WIDTH * 4, 0, WIDTH * 4) }
+}
+
+/// A canvas that is not for the window, with as many rows as it needs. It starts out clear.
+fn Canvas.with_rows(rows: i32) -> Canvas {
+    Canvas { pixels: Vec.zeroed_u8(rows.to_u64() * WIDTH * 4), columns: VIEW_COLUMNS, rows: Span { from: 0, to: rows } }
+}
+
+/// Makes the first rows clear, up to a column.
+fn Canvas.wipe(mut c: Canvas, columns: i32, rows: i32) {
+    for y in 0..rows { blank(mut c.pixels.slice_mut(offset(0, y), offset(columns, y))) }
+}
+
+fn blank(mut pixels: [u8]) { pixels.fill(0) }
+
+@inline
+fn Canvas.put(mut c: Canvas, at: u64, colour: Colour) {
+    // The last byte first: once that is known to be inside, so are the others.
+    c.pixels[at + 3] = 255
+    c.pixels[at] = colour.r
+    c.pixels[at + 1] = colour.g
+    c.pixels[at + 2] = colour.b
+}
+
+/// Lays a colour over a pixel. `alpha` is out of 255.
+@inline
+fn Canvas.blend(mut c: Canvas, at: u64, colour: Colour, alpha: u32) {
+    if alpha == 0 { return }
+    if alpha == 255 {
+        c.put(at, colour)
+        return
+    }
+    c.pixels[at] = mix(c.pixels[at], colour.r, alpha)
+    c.pixels[at + 1] = mix(c.pixels[at + 1], colour.g, alpha)
+    c.pixels[at + 2] = mix(c.pixels[at + 2], colour.b, alpha)
+    c.pixels[at + 3] = mix(c.pixels[at + 3], 255, alpha)
+}
+
+/// `(below * (255 - alpha) + above * alpha) / 255`, to the nearest.
+@inline
+fn mix(below: u8, above: u8, alpha: u32) -> u8 {
+    ((below.to_u32() * (255 - alpha) + above.to_u32() * alpha + 127) / 255).to_u8()
+}
+
+@derive(Copy)
+struct Span {
+    from: i32
+    to: i32
+}
+
+/// Graphics hardware places corners on a grid of 256ths of a pixel.
+@inline
+fn snap(x: f32) -> f64 { std.f64.round_ties_even(x.to_f64() * 256.0) / 256.0 }
+
+/// The pixels, out of `limits`, whose centres are between two edges.
+fn covered(a: f64, b: f64, limits: Span) -> Span {
+    Span {
+        from: std.num.max(std.f64.ceil(a - 0.5).to_i32(), limits.from),
+        to: std.num.min(std.f64.ceil(b - 0.5).to_i32(), limits.to)
+    }
+}
+
+@inline
+fn offset(x: i32, y: i32) -> u64 { (y.to_u64() * WIDTH + (x + LEFT_BAR).to_u64()) * 4 }
+
+pub fn Canvas.fill(mut c: Canvas, r: Rect, colour: Colour) {
+    let x: f32 = r.x * SCALE
+    let y: f32 = r.y * SCALE
+    c.fill_scaled(Rect { x, y, w: r.w * SCALE, h: r.h * SCALE }, .Plain(colour))
+}
+
+priv fn Canvas.fill_scaled(mut c: Canvas, r: Rect, paint: Paint) {
+    let across: Span = covered(snap(r.x), snap(r.x + r.w), c.columns)
+    let down: Span = covered(snap(r.y), snap(r.y + r.h), c.rows)
+    for y in down.from..down.to {
+        match paint {
+            .Plain(colour) => for x in across.from..across.to { c.put(offset(x, y), colour) },
+            .Rainbow(ripple) => for x in across.from..across.to { c.put(offset(x, y), ripple.colour_at(x, y)) }
+        }
+    }
+}
+
+/// Darkens a rectangle, so that text on it can be read.
+fn Canvas.shade(mut c: Canvas, r: Rect) {
+    let across: Span = covered(snap(r.x * SCALE), snap((r.x + r.w) * SCALE), c.columns)
+    let down: Span = covered(snap(r.y * SCALE), snap((r.y + r.h) * SCALE), c.rows)
+    for y in down.from..down.to {
+        darken(mut c.pixels.slice_mut(offset(across.from, y), offset(across.to, y)))
+    }
+}
+
+fn darken(mut row: [u8]) {
+    for level in mut row { level = (level.to_u32() * 85 >> 8).to_u8() }
+}
+
+/// A straight line, both ends included, one logical unit thick. It must be level or upright.
+pub fn Canvas.line(mut c: Canvas, a: Point, b: Point, paint: Paint) {
+    let x: i32 = std.num.min(a.x, b.x)
+    let y: i32 = std.num.min(a.y, b.y)
+    let w: i32 = std.num.max(a.x, b.x) - x + 1
+    let h: i32 = std.num.max(a.y, b.y) - y + 1
+    c.fill_scaled(Rect { x: x.to_f32() * SCALE, y: y.to_f32() * SCALE, w: w.to_f32() * SCALE, h: h.to_f32() * SCALE }, paint)
+}
+
+/// The outline of a rectangle, one logical unit thick.
+pub fn Canvas.outline(mut c: Canvas, r: Rect, paint: Paint) {
+    let right: f32 = r.x + r.w - 1.0
+    let bottom: f32 = r.y + r.h - 1.0
+    let wide: f32 = (right - r.x) * SCALE
+    let high: f32 = (bottom - r.y) * SCALE
+    c.fill_scaled(Rect { x: r.x * SCALE, y: r.y * SCALE, w: wide, h: SCALE }, paint)
+    c.fill_scaled(Rect { x: right * SCALE, y: r.y * SCALE, w: SCALE, h: high }, paint)
+    c.fill_scaled(Rect { x: r.x * SCALE + SCALE, y: bottom * SCALE, w: wide, h: SCALE }, paint)
+    c.fill_scaled(Rect { x: r.x * SCALE, y: r.y * SCALE + SCALE, w: SCALE, h: high }, paint)
+}
+
+/// Where a picture lands: its edges in pixels.
+@derive(Copy)
+struct Edges {
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+fn Edges.of(r: Rect) -> Edges {
+    Edges { left: snap(r.x * SCALE), top: snap(r.y * SCALE), right: snap((r.x + r.w) * SCALE), bottom: snap((r.y + r.h) * SCALE) }
+}
+
+/// The row or column of a picture `count` long that shows at a pixel's centre. Corners on a grid often
+/// put that exactly between two of them. Measuring from the far edge in 32 bits, as graphics hardware
+/// does, then settles it the same way.
+@inline
+fn sample(pixel: i32, from: f64, to: f64, count: u64) -> u64 {
+    let a: f32 = from.to_f32()
+    let b: f32 = to.to_f32()
+    nearest(1.0 - (b - pixel.to_f32() - 0.5) * (1.0 / (b - a)), count)
+}
+
+/// The row or column at a place from 0 to 1.
+@inline
+fn nearest(at: f32, count: u64) -> u64 { std.num.min((at * count.to_f32()).to_u64(), count - 1) }
+
+/// Turned pictures settle a pixel exactly between two of the picture's for the earlier one.
+const TIE: f64 = 0.000001
+
+@inline
+fn nearest_turned(at: f64, count: u64) -> u64 {
+    std.num.min(std.f64.max(at * count.to_f64() - TIE, 0.0).to_u64(), count - 1)
+}
+
+/// Writes a line of text with its top left corner at `at`.
+pub fn Canvas.text(mut c: Canvas, fonts: Fonts, face: Face, text: str, at: Point, colour: Colour) {
+    let line: Line = fonts.write(face, text)
+    if line.w == 0 { return }
+    let e: Edges = Edges.of(Rect { x: at.x.to_f32(), y: at.y.to_f32(), w: line.w.to_f32(), h: line.h.to_f32() })
+    let across: Span = covered(e.left, e.right, c.columns)
+    let down: Span = covered(e.top, e.bottom, c.rows)
+    for y in down.from..down.to {
+        let row: u64 = sample(y, e.top, e.bottom, line.h) * line.w
+        for x in across.from..across.to {
+            c.blend(offset(x, y), colour, line.coverage[row + sample(x, e.left, e.right, line.w)].to_u32())
+        }
+    }
+}
+
+@inline
+priv fn Canvas.blend_word(mut c: Canvas, at: u64, word: u32) {
+    let colour: Colour = Colour { r: word.to_u8(), g: (word >> 8).to_u8(), b: (word >> 16).to_u8() }
+    c.blend(at, colour, word >> 24)
+}
+
+pub fn Canvas.sprite(mut c: Canvas, sprites: Sprites, n: u64, r: Rect) {
+    let p: Sprite = sprites.get(n)
+    let e: Edges = Edges.of(r)
+    let across: Span = covered(e.left, e.right, c.columns)
+    let down: Span = covered(e.top, e.bottom, c.rows)
+    for y in down.from..down.to {
+        let run: u64 = sprites.row(p, sample(y, e.top, e.bottom, p.h))
+        for x in across.from..across.to {
+            let column: u64 = sample(x, e.left, e.right, p.w)
+            while sprites.run_end(run) <= column { run += 1 }
+            c.blend_word(offset(x, y), sprites.run_colour(p, run))
+        }
+    }
+}
+
+/// A corner of a turned picture: where it lands, and which corner of the picture it is.
+@derive(Copy)
+struct Corner {
+    x: f64
+    y: f64
+    u: f64
+    v: f64
+}
+
+/// Which side of the line from `a` to `b` a point is on, and how far.
+@inline
+fn side(a: Corner, b: Corner, x: f64, y: f64) -> f64 { (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) }
+
+/// Draws a picture turned clockwise by `degrees` about its middle, as two triangles.
+pub fn Canvas.sprite_turned(mut c: Canvas, sprites: Sprites, n: u64, r: Rect, degrees: f64) {
+    if std.f64.trunc(degrees / 360.0) == degrees / 360.0 {
+        c.sprite(sprites, n, r)
+        return
+    }
+    let radians: f32 = (std.f64.PI * degrees / 180.0).to_f32()
+    let sin: f32 = std.f32.sin(radians)
+    let cos: f32 = std.f32.cos(radians)
+    let half_w: f32 = r.w / 2.0
+    let half_h: f32 = r.h / 2.0
+    let corners: [Corner; 4] = [Corner { x: 0.0, y: 0.0, u: 0.0, v: 0.0 }; 4]
+    for i in 0..corners.len() {
+        // Clockwise from the top left.
+        let is_right: bool = i == 1 || i == 2
+        let is_low: bool = i >= 2
+        let dx: f32 = if is_right { r.w - half_w } else { -half_w }
+        let dy: f32 = if is_low { r.h - half_h } else { -half_h }
+        corners[i] = Corner {
+            x: snap((cos * dx - sin * dy + (r.x + half_w)) * SCALE),
+            y: snap((sin * dx + cos * dy + (r.y + half_h)) * SCALE),
+            u: if is_right { 1.0 } else { 0.0 },
+            v: if is_low { 1.0 } else { 0.0 }
+        }
+    }
+    let p: Sprite = sprites.get(n)
+    c.triangle(sprites, p, corners[0], corners[1], corners[2])
+    c.triangle(sprites, p, corners[0], corners[2], corners[3])
+}
+
+/// Draws half of a picture. The corners go clockwise. A pixel exactly on an edge belongs to the
+/// triangle right of it or below it, so that two halves never both draw it.
+priv fn Canvas.triangle(mut c: Canvas, sprites: Sprites, p: Sprite, a: Corner, b: Corner, d: Corner) {
+    let area: f64 = side(a, b, d.x, d.y)
+    if area <= 0.0 { return }
+    let across: Span = covered(std.f64.min(a.x, std.f64.min(b.x, d.x)), std.f64.max(a.x, std.f64.max(b.x, d.x)), c.columns)
+    let down: Span = covered(std.f64.min(a.y, std.f64.min(b.y, d.y)), std.f64.max(a.y, std.f64.max(b.y, d.y)), c.rows)
+    for j in down.from..down.to {
+        let y: f64 = j.to_f64() + 0.5
+        for i in across.from..across.to {
+            let x: f64 = i.to_f64() + 0.5
+            let for_d: f64 = side(a, b, x, y)
+            let for_a: f64 = side(b, d, x, y)
+            let for_b: f64 = side(d, a, x, y)
+            if !is_inside(for_d, a, b) || !is_inside(for_a, b, d) || !is_inside(for_b, d, a) { continue }
+            let u: f64 = (for_a * a.u + for_b * b.u + for_d * d.u) / area
+            let v: f64 = (for_a * a.v + for_b * b.v + for_d * d.v) / area
+            let column: u64 = nearest_turned(u, p.w)
+            let row: u64 = nearest_turned(v, p.h)
+            c.blend_word(offset(i, j), sprites.pixel(p, column, row))
+        }
+    }
+}
+
+@inline
+fn is_inside(distance: f64, from: Corner, to: Corner) -> bool {
+    distance > 0.0 || (distance == 0.0 && (to.y < from.y || (to.y == from.y && to.x > from.x)))
+}
+
+test "a filled rectangle covers the pixels whose centres are inside it" {
+    let c: Canvas = Canvas.new()
+    // 100 logical units are 72 pixels.
+    c.fill(Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, WHITE)
+    assert c.pixels[offset(0, 0)] == 255 && c.pixels[offset(71, 71)] == 255
+    assert c.pixels[offset(72, 0)] == 0 && c.pixels[offset(0, 72)] == 0
+    assert c.pixels[offset(-1, 0)] == 0
+}
+
+test "drawing outside the view is cut off" {
+    let c: Canvas = Canvas.new()
+    c.fill(Rect { x: -500.0, y: -500.0, w: 5000.0, h: 5000.0 }, WHITE)
+    assert c.pixels[offset(-1, 5)] == 0 && c.pixels[offset(0, 5)] == 255
+    assert c.pixels[offset(1007, 719)] == 255 && c.pixels[offset(1008, 719)] == 0
+}
+
+test "blending rounds to the nearest" {
+    assert mix(0, 255, 128) == 128
+    assert mix(255, 0, 255) == 0
+    assert mix(10, 10, 77) == 10
+}
+
+test "a rainbow depends on the place and the moment alone" {
+    let now: Ripple = Ripple.new(500.0, 500.0, 0)
+    // Rings: as far from the middle is the same colour, whichever way.
+    assert now.colour_at(360 + 40, 360) == now.colour_at(360, 360 + 40)
+    assert now.colour_at(360 + 40, 360) != now.colour_at(360 + 100, 360)
+    // They move outward, and after one round everything is as it was.
+    let later: Ripple = Ripple.new(500.0, 500.0, RIPPLE_STEPS / 4)
+    assert later.colour_at(360 + 40 + (RIPPLE_WIDTH / 4.0).to_i32(), 360) == now.colour_at(360 + 40, 360)
+    assert Ripple.new(500.0, 500.0, RIPPLE_STEPS).colour_at(400, 300) == now.colour_at(400, 300)
+}

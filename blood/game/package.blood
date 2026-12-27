@@ -1,0 +1,7 @@
+/// The whole game: rules, screens, rasteriser and mixer. It asks for no host access at all, so
+/// everything it does follows from its inputs and can be replayed.
+Package {
+    name: "pacman"
+    version: "1.0.0"
+    caps: []
+}

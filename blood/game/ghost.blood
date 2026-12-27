@@ -1,0 +1,341 @@
+namespace pacman
+
+@derive(Copy, Eq, Show)
+pub enum Mood {
+    Scatter
+    Chase
+    Frightened
+    /// Only a pair of eyes, on its way home.
+    Eaten
+}
+
+/// How a ghost picks its target.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Red
+    Pink
+    Blue
+    Yellow
+}
+
+const KINDS: [Kind; 4] = [.Red, .Pink, .Blue, .Yellow]
+
+pub const GHOST_FRAMES: u64 = 4
+const GHOST_FRAME_MS: i64 = 100
+/// A ghost is a little taller than wide.
+const TALL: f64 = 1.15
+
+/// A ghost as last drawn. Collisions use this too.
+@derive(Copy)
+pub struct GhostPose {
+    pub body: Rect = Rect {}
+    pub mood: Mood = .Chase
+    pub frame: u64 = 0
+    /// The left eye, and how far right of it the other is.
+    pub eye: Rect = Rect {}
+    pub other_eye_x: f32 = 0.0
+    pub heading: Option<Heading> = .None
+}
+
+/// How long each mood lasts at a level, in ms.
+@derive(Copy)
+pub struct Tempers {
+    pub scatter: i64
+    pub chase: i64
+    pub fright: i64
+}
+
+pub fn Tempers.at_level(level: i32) -> Tempers {
+    let l: i64 = level.to_i64()
+    Tempers { scatter: 15000 - 1000 * l, chase: 30000, fright: 9000 - 250 * l }
+}
+
+pub struct Ghost {
+    pub kind: Kind
+    /// Which set of pictures it uses.
+    pub skin: u64
+    pub x: f64
+    pub y: f64
+    pub size: f32
+    pub speed: f64
+    pub normal_speed: f64
+    pub mood: Mood
+    pub heading: Option<Heading>
+    pub cell: Cell
+    /// The passages of `cell` when the ghost entered it. In Crazy mode the walls can change since,
+    /// and a ghost goes by what it saw.
+    pub links: Links
+    /// The next cell it is heading for.
+    pub next: Cell
+    pub chasing_since: i64
+    pub scattering_since: i64
+    pub frightened_since: i64
+    pub hit_at: i64
+    pub frames: Frames
+    pub pose: GhostPose
+    priv moved_at: i64
+}
+
+/// The ghost with this number, waiting at home.
+pub fn Ghost.new(number: u64, size: f32, level: i32, pac_speed: f64, maze: Maze, now: i64) -> Ghost {
+    let speed: f64 = if level > 8 { pac_speed * 0.90 } else { (0.7 + level.to_f64() * 0.03) * pac_speed }
+    let ghost: Ghost = Ghost {
+        kind: KINDS[number % 4],
+        skin: if number > 3 { number % 5 } else { number },
+        x: 10.0,
+        y: 10.0,
+        size,
+        speed,
+        normal_speed: speed,
+        mood: .Chase,
+        heading: if number == 0 { .Some(.Up) } else { .None },
+        cell: Cell { i: 0, j: 0 },
+        links: Links {},
+        next: Cell { i: 0, j: 0 },
+        chasing_since: now,
+        scattering_since: now,
+        frightened_since: now,
+        hit_at: now,
+        frames: Frames { since: now },
+        pose: GhostPose {},
+        moved_at: now
+    }
+    ghost.strike_pose()
+    ghost.go_home(number, maze)
+    ghost
+}
+
+/// Puts a ghost in its place in the home. Its mood and speed stay as they are.
+pub fn Ghost.go_home(mut g: Ghost, number: u64, maze: Maze) {
+    let grid: Grid = maze.grid
+    let place: i32 = (number % 4).to_i32()
+    let cell: Cell = Cell { i: grid.columns / 2 - place % 2, j: grid.middle() }
+    let at: Rect = grid.rect(cell)
+    g.enter(cell, maze)
+    g.x = (at.x + at.w / 2.0 - g.pose.body.w / 2.0 + (place - 1).to_f32() * g.size).to_f64()
+    g.y = (at.y + at.h / 2.0 - g.pose.body.h / 2.0).to_f64()
+    g.next = cell.step(if place % 2 == 1 { .Right } else { .Left })
+}
+
+priv fn Ghost.enter(mut g: Ghost, cell: Cell, maze: Maze) {
+    g.cell = cell
+    g.links = maze.links(cell)
+}
+
+pub fn Ghost.strike_pose(mut g: Ghost) {
+    let size: f64 = g.size.to_f64()
+    let body: Rect = Rect { x: g.x.to_f32(), y: g.y.to_f32(), w: g.size, h: (size * TALL).to_f32() }
+    let eye: f32 = (size / 2.5).to_f32()
+    let half_eye: f64 = (eye / 2.0).to_f64()
+    let x: f32 = (g.x + size / 4.0 - half_eye + size / 60.0).to_f32()
+    let y: f32 = (g.y + TALL * size * 0.33333 - half_eye).to_f32()
+    match g.heading {
+        .Some(.Right) => x = (x.to_f64() + size / 20.0).to_f32(),
+        .Some(.Left) => x = (x.to_f64() - size / 30.0).to_f32(),
+        .Some(.Up) => y = (y.to_f64() - TALL * size / 20.0).to_f32(),
+        .Some(.Down) => y = (y.to_f64() + TALL * size / 20.0).to_f32(),
+        .None => ()
+    }
+    g.pose = GhostPose {
+        body,
+        mood: g.mood,
+        frame: g.frames.at,
+        eye: Rect { x, y, w: eye, h: eye },
+        other_eye_x: (x.to_f64() + (size * 2.0 / 4.0 - size / 60.0)).to_f32(),
+        heading: g.heading
+    }
+}
+
+/// Sends the ghost back the way it came.
+pub fn Ghost.turn_back(mut g: Ghost, grid: Grid) {
+    let .Some(heading) = g.heading else { return }
+    let back: Heading = heading.opposite()
+    if !g.links.has(back) { return }
+    let to: Cell = g.next.step(back).step(back)
+    g.next = Cell { i: std.num.clamp(to.i, 0, grid.columns - 1), j: std.num.clamp(to.j, 0, grid.rows - 1) }
+}
+
+pub fn Ghost.frighten(mut g: Ghost, grid: Grid, now: i64) {
+    if g.mood == .Eaten { return }
+    g.mood = .Frightened
+    g.frightened_since = now
+    g.speed = g.normal_speed * 0.8
+    g.turn_back(grid)
+}
+
+pub fn Ghost.be_eaten(mut g: Ghost) {
+    g.mood = .Eaten
+    g.speed = g.normal_speed * 3.0
+}
+
+/// On reaching the centre of a new cell, a ghost may change its mood, then picks where to go next.
+pub fn Ghost.think(mut g: Ghost, maze: Maze, pac: Pac, tempers: Tempers, mut rng: Rng, now: i64) {
+    let .Some(cell) = g.cell_reached(maze.grid) else { return }
+    g.enter(cell, maze)
+    g.change_mood(maze.grid, tempers, now)
+    let target: Cell = g.pick_target(maze, pac, mut rng)
+    g.next = g.pick_next(maze, target)
+}
+
+/// The cell, other than its own, whose centre the ghost is on.
+priv fn Ghost.cell_reached(g: Ghost, grid: Grid) -> Option<Cell> {
+    let body: Rect = g.pose.body
+    let x: i32 = (body.x + body.w / 2.0).to_i32()
+    let y: i32 = (body.y + body.h / 2.0).to_i32()
+    for i in 0..grid.columns {
+        let column: Rect = grid.rect(Cell { i, j: 0 })
+        if !is_near(x, (column.x + column.w / 2.0).to_i32()) { continue }
+        for j in 0..grid.rows {
+            let c: Cell = Cell { i, j }
+            let at: Rect = grid.rect(c)
+            if c != g.cell && is_near(y, (at.y + at.h / 2.0).to_i32()) { return .Some(c) }
+        }
+    }
+    .None
+}
+
+fn is_near(a: i32, b: i32) -> bool { a - b < 6 && b - a < 6 }
+
+priv fn Ghost.change_mood(mut g: Ghost, grid: Grid, tempers: Tempers, now: i64) {
+    if g.mood == .Chase && now - g.chasing_since > tempers.chase {
+        g.mood = .Scatter
+        g.scattering_since = now
+        g.turn_back(grid)
+    }
+    let scattered: bool = g.mood == .Scatter && now - g.scattering_since > tempers.scatter
+    let calmed: bool = g.mood == .Frightened && now - g.frightened_since > tempers.fright
+    if scattered || calmed {
+        g.mood = .Chase
+        g.chasing_since = now
+        g.speed = g.normal_speed
+        g.turn_back(grid)
+    }
+}
+
+priv fn Ghost.pick_target(mut g: Ghost, maze: Maze, pac: Pac, mut rng: Rng) -> Cell {
+    let grid: Grid = maze.grid
+    let last: Cell = Cell { i: grid.columns - 1, j: grid.rows - 1 }
+    if g.mood == .Frightened { return random_open_cell(maze, mut rng) }
+    if g.mood == .Eaten {
+        let home: Cell = Cell { i: last.i / 2, j: last.j / 2 }
+        if g.cell == home { g.revive(grid) }
+        return home
+    }
+    let scatter: bool = g.mood == .Scatter
+    match g.kind {
+        .Red => if scatter { Cell { i: last.i, j: 0 } } else { pac.cell },
+        .Pink => {
+            if scatter { return Cell { i: 0, j: 0 } }
+            let ahead: Cell = pac.cell.step(pac.facing()).step(pac.facing())
+            steer_clear(maze, if grid.holds(ahead) { ahead } else { pac.cell })
+        },
+        .Blue => {
+            if scatter { return last }
+            // Twice the way from itself to just ahead of Pac-Man.
+            let ahead: Cell = pac.cell.step(pac.facing())
+            steer_clear(maze, Cell {
+                i: std.num.clamp(2 * ahead.i - g.cell.i, 0, last.i),
+                j: std.num.clamp(2 * ahead.j - g.cell.j, 0, last.j)
+            })
+        },
+        .Yellow => {
+            // Shy: it runs to its corner when it gets close.
+            let close: bool = grid.distance(pac.cell, g.cell) < 4.0 * (grid.cell + grid.gap)
+            if scatter || close { Cell { i: 0, j: last.j } } else { pac.cell }
+        }
+    }
+}
+
+priv fn Ghost.revive(mut g: Ghost, grid: Grid) {
+    let at: Rect = grid.rect(g.cell)
+    g.mood = .Chase
+    g.speed = g.normal_speed
+    g.x = (at.x + at.w / 2.0 - g.size / 2.0).to_f64()
+    g.y = grid.centred_y(g.cell, TALL * g.size.to_f64())
+}
+
+fn random_open_cell(maze: Maze, mut rng: Rng) -> Cell {
+    loop {
+        let i: i32 = rng.below(maze.grid.columns)
+        let c: Cell = Cell { i, j: rng.below(maze.grid.rows) }
+        if !maze.grid.is_siding(c) && !maze.is_isolated(c) { break c }
+    }
+}
+
+/// Moves a target out of walled-off cells: up one if there is no way in, then down one if that did
+/// not help.
+fn steer_clear(maze: Maze, c: Cell) -> Cell {
+    let up: Cell = if maze.is_isolated(c) { c.step(.Up) } else { c }
+    if maze.grid.is_siding(up) || maze.is_isolated(up) { up.step(.Down) } else { up }
+}
+
+/// The best neighbour toward the target. A ghost never turns round here: if the shortest way starts
+/// behind it, it takes the neighbour that is closest in a straight line.
+priv fn Ghost.pick_next(g: Ghost, maze: Maze, target: Cell) -> Cell {
+    let best: Cell = g.next
+    let nearest: f64 = std.f64.INFINITY
+    for way in [Heading.Left, Heading.Right, Heading.Up, Heading.Down] {
+        if g.heading == .Some(way.opposite()) { continue }
+        if maze.neighbour(g.cell, way) is .Some(to) {
+            let distance: f64 = maze.grid.distance(target, to)
+            if distance < nearest {
+                nearest = distance
+                best = to
+            }
+        }
+    }
+    if maze.first_step(g.cell, target) is .Some(to) {
+        for way in HEADINGS {
+            if g.cell.step(way) == to && g.heading != .Some(way.opposite()) { best = to }
+        }
+    }
+    best
+}
+
+const GHOST_LONGEST_MOVE: f64 = 0.008
+
+/// Moves toward the next cell. Walls need no check: ghosts only ever head for open neighbours.
+pub fn Ghost.walk(mut g: Ghost, maze: Maze, now: i64) -> Portals {
+    let grid: Grid = maze.grid
+    let dt: f64 = std.f64.min((now - g.moved_at).to_f64() / 1000.0, GHOST_LONGEST_MOVE)
+    g.moved_at = now
+    if g.cell.i > g.next.i {
+        g.heading = .Some(.Left)
+    } else if g.cell.j < g.next.j {
+        g.heading = .Some(.Down)
+    } else if g.cell.i < g.next.i {
+        g.heading = .Some(.Right)
+    } else if g.cell.j > g.next.j {
+        g.heading = .Some(.Up)
+    }
+    let step: f64 = dt * g.speed
+    match g.heading {
+        .Some(.Left) => g.x -= step,
+        .Some(.Right) => g.x += step,
+        .Some(.Up) => g.y -= step,
+        .Some(.Down) => g.y += step,
+        .None => ()
+    }
+
+    let seen: Portals = Portals {}
+    let left: Cell = Cell { i: 0, j: grid.middle() }
+    let right: Cell = Cell { i: grid.columns - 1, j: grid.middle() }
+    if g.cell == left {
+        seen.left = true
+        if g.pose.body.touches(grid.left_portal()) {
+            g.enter(right, maze)
+            g.x = grid.right_exit((grid.right_edge() - g.size).to_f64())
+            g.y = grid.centred_y(right, TALL * g.size.to_f64())
+        }
+    }
+    if g.cell == right {
+        seen.right = true
+        if g.pose.body.touches(grid.right_portal()) {
+            g.enter(left, maze)
+            g.x = grid.left_exit()
+            g.y = grid.centred_y(left, TALL * g.size.to_f64())
+        }
+    }
+    g.frames.advance(now, GHOST_FRAME_MS, GHOST_FRAMES)
+    seen
+}

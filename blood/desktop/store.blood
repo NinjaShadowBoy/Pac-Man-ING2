@@ -1,0 +1,54 @@
+namespace desktop
+
+/// Where the scores, the open levels and the settings are kept between games.
+struct Store {
+    folder: str
+    /// False when the folder holds scores that cannot be read and could not be put aside either.
+    priv may_write: bool = true
+}
+
+/// The place Linux programs keep their data: `~/.local/share/pac-man-blood`, unless the player moved it.
+fn Store.find() -> Store needs { std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let base: str = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    // A path that is not absolute does not count, by the rules for XDG_DATA_HOME.
+    if !base.starts_with("/") { base = "$home/.local/share" }
+    Store { folder: "$base/pac-man-blood" }
+}
+
+priv fn Store.path(s: Store) -> str { "${s.folder}/save.json" }
+
+/// Reads the last save. A first game starts from the original's scores in `game_folder`.
+fn Store.load(mut s: Store, game_folder: str) -> pacman.Save needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(s.path()) ?? false) { return first_save(game_folder) }
+    try { pacman.Save.decode(std.sys.Fs.read_text(s.path())?)? } catch {
+        _ => {
+            // Never write over scores that could still be rescued.
+            try {
+                std.sys.Fs.rename(s.path(), "${s.folder}/save.damaged.json")?
+                warn("${s.path()} cannot be read; it was put aside as save.damaged.json")
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    s.may_write = false
+                    warn("${s.path()} cannot be read or put aside ($kind); this game will not be saved")
+                }
+            }
+            first_save(game_folder)
+        }
+    }
+}
+
+fn first_save(game_folder: str) -> pacman.Save needs { std.sys.Fs } {
+    try {
+        pacman.Save.import(std.sys.Fs.read("$game_folder/data/high.dat")?, std.sys.Fs.read("$game_folder/data/records.dat")?)
+    } catch { std.sys.IoError { .. } => pacman.Save.new() }
+}
+
+/// Writes a save. The old one stays whole until the new one is.
+fn Store.keep(s: Store, save: pacman.Save) needs { std.sys.Fs, std.sys.Stdio } {
+    if !s.may_write { return }
+    try {
+        std.sys.Fs.make_dir_all(s.folder)?
+        std.sys.Fs.write_atomic(s.path(), std.bytes.of_str(save.encode()))?
+    } catch { std.sys.IoError { path, kind } => warn("the game cannot be saved: $path: $kind") }
+}

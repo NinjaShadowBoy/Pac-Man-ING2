@@ -1,0 +1,63 @@
+namespace pacman
+
+fn mode_name(mode: Mode) -> str {
+    match mode {
+        .Classic => "Classic",
+        .Random => "Random",
+        .Crazy => "Crazy"
+    }
+}
+
+/// `text` with spaces after it up to `width` characters.
+fn padded(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    let length: u64 = 0
+    for _ in text.chars() { length += 1 }
+    if length < width { out.push(" ".repeat(width - length)) }
+    out
+}
+
+fn record_line(place: u64, r: Record) -> str {
+    let number: str = if place < 10 { " $place" } else { "$place" }
+    "$number> ${padded(r.name, 20)}${padded(mode_name(r.mode), 10)}${padded("${r.level + 1}", 4)}  ${r.score}"
+}
+
+pub fn draw_leader_board(mut c: Canvas, fonts: Fonts, records: [Record]) {
+    let head: str = "         Name              Mode   lvl   Score"
+    let at: Point = Point { x: 100, y: 100 }
+    c.clear(NIGHT)
+    c.text(fonts, .Crackman70, head, at, YELLOW)
+    at.y += fonts.measure(.Crackman70, head).h
+    for n in 0..records.len() {
+        let line: str = record_line(n + 1, records[n])
+        let colour: Colour = if n % 2 == 1 { Colour { r: 230, g: 230, b: 230 } } else { Colour { r: 230, g: 230, b: 150 } }
+        c.text(fonts, .Joystix30, line, at, colour)
+        at.y += fonts.measure(.Joystix30, line).h
+    }
+}
+
+const CREDITS: [str; 4] = [
+    "Developed by Abena Alex Nelson Ryan",
+    "at Saint Jean University during his",
+    "last year of common core (2023-2024).",
+    "From March to May 2024 "
+]
+const FAREWELL: str = "      Don't forget!! ...  Have fun ;)"
+
+pub fn draw_credits(mut c: Canvas, fonts: Fonts) {
+    let at: Point = Point { x: 100, y: 100 }
+    c.clear(NIGHT)
+    c.text(fonts, .Crackman100, "Credits", at, YELLOW)
+    at.y += fonts.measure(.Crackman100, "Credits").h
+    for line in CREDITS {
+        c.text(fonts, .Consolas50, line, at, WHITE)
+        at.y += fonts.measure(.Consolas50, line).h
+    }
+    at.y += fonts.measure(.Crackman60, FAREWELL).h
+    c.text(fonts, .Crackman60, FAREWELL, at, WHITE)
+}
+
+test "leader board lines are laid out in columns" {
+    let r: Record = Record { name: "Zoé", mode: .Random, level: 4, score: 1230 }
+    assert record_line(3, r) == " 3> Zoé                 Random    5     1230"
+}

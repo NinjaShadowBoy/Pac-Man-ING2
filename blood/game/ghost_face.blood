@@ -1,0 +1,387 @@
+namespace pacman
+
+// Ghosts of the 3D view. How they look has no part in the rules, which know nothing of it.
+
+/// What a ghost does with its face.
+@derive(Copy)
+struct Expression {
+    /// Where the body is turned: clockwise from the right, in degrees.
+    facing: f32 = 90.0
+    /// Where the eyes look: to the ghost's own left (-1) or right (1), as the player sees it from the
+    /// front, and down (-1) or up (1).
+    across: f32 = 0.0
+    up: f32 = 0.0
+    /// How far the upper lids are down, from 0 to 1, and how much lower they are toward the nose. That
+    /// makes a ghost look angry; the other way round it looks worried.
+    lids: f32 = 0.0
+    slant: f32 = 0.0
+    /// How large the pupils are, for the size of the eyes.
+    pupils: f32 = 0.5
+    /// How far a blink has closed the eyes.
+    blink: f32 = 0.0
+}
+
+/// How far a ghost turns in one step of the game, in degrees: a quarter takes 0.15 seconds.
+const GHOST_TURN: f32 = 1.2
+/// How far the eyes move in one step, and how fast the rest of a face changes.
+const EYES_TURN: f32 = 0.03
+const FACE_CHANGE: f32 = 0.008
+/// Going left or right ghosts stay turned to the player by this many degrees, so that both eyes show.
+const TO_PLAYER: f32 = 45.0
+/// How many steps a blink takes, and how many there are between two, at least.
+const BLINK: u64 = 80
+const BLINK_PAUSE: u64 = 1100
+
+/// Moves on the faces of the ghosts.
+fn Scene.liven(mut s: Scene, ghosts: [Ghost], pac: PacPose, frame: u64) {
+    let steps: f32 = (if frame > s.faced_at { std.num.min(frame - s.faced_at, 360) } else { 0 }).to_f32()
+    s.faced_at = frame
+    while s.faces.len() < ghosts.len() { s.faces.push(Expression {}) }
+    for n in 0..ghosts.len() { s.faces[n] = s.faces[n].moved(goal_of(ghosts[n].pose, pac, s.faces[n].facing, n, frame), steps) }
+}
+
+/// What a ghost's face is turning into.
+fn goal_of(p: GhostPose, pac: PacPose, facing: f32, n: u64, frame: u64) -> Expression {
+    let goal: Expression = Expression {
+        facing: match p.heading {
+            .Some(.Right) => TO_PLAYER,
+            .Some(.Left) => 180.0 - TO_PLAYER,
+            .Some(.Up) => 270.0,
+            _ => 90.0
+        },
+        blink: blink_at(frame + n * 611, n)
+    }
+    let (sin, cos): (f32, f32) = sin_cos(facing)
+    let (x, y): (f32, f32) = middle_of(p.body)
+    let (pac_x, pac_y): (f32, f32) = middle_of(pac.body)
+    let (dx, dy): (f32, f32) = (pac_x - x, pac_y - y)
+    let far: f32 = std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+    // Someone behind them they see from the corner of the eye.
+    let across: f32 = (dx * sin - dy * cos) / far
+    if dx * cos + dy * sin < 0.0 { across = if across < 0.0 { -1.0 } else { 1.0 } }
+    match p.mood {
+        // Fixed on Pac-Man, and angrier the nearer it is.
+        .Chase => {
+            let near: f32 = std.f32.clamp(1.3 - far / (p.body.w * SCALE * 6.0), 0.0, 1.0)
+            Expression { across, up: -0.7 * dy / far, lids: 0.14 + 0.08 * near, slant: 0.05 + 0.19 * near, ..goal }
+        },
+        // At ease, looking around.
+        .Scatter => {
+            let glance: Rng = Rng.new((frame / (420 + n * 70)) * 8 + n)
+            Expression { across: (glance.below(3) - 1).to_f32() * 0.9, up: (glance.below(3) - 1).to_f32() * 0.5, lids: 0.22, pupils: 0.55, ..goal }
+        },
+        // Eyes wide open, darting about.
+        .Frightened => {
+            let glance: Rng = Rng.new((frame / 110) * 8 + n)
+            Expression { across: (glance.below(3) - 1).to_f32(), up: (glance.below(3) - 1).to_f32() * 0.6, lids: 0.08, slant: -0.25, pupils: 0.32, ..goal }
+        },
+        .Eaten => Expression { up: 0.3, ..goal }
+    }
+}
+
+/// How closed a blink has the eyes at a step. Every other one is double.
+fn blink_at(step: u64, n: u64) -> f32 {
+    let round: u64 = BLINK_PAUSE + n * 170
+    let at: u64 = step % round
+    if at >= BLINK && step / round % 2 == 1 { at = at - BLINK }
+    if at >= BLINK { return 0.0 }
+    let half: f32 = BLINK.to_f32() / 2.0
+    let from_middle: f32 = at.to_f32() - half
+    // Closed for a moment in the middle.
+    std.f32.min((1.0 - std.f32.max(from_middle, -from_middle) / half) * 1.6, 1.0)
+}
+
+fn Expression.moved(f: Expression, goal: Expression, steps: f32) -> Expression {
+    let change: f32 = FACE_CHANGE * steps
+    Expression {
+        facing: turned(f.facing, goal.facing, GHOST_TURN * steps),
+        across: near_to(f.across, goal.across, EYES_TURN * steps),
+        up: near_to(f.up, goal.up, EYES_TURN * steps),
+        lids: near_to(f.lids, goal.lids, change),
+        slant: near_to(f.slant, goal.slant, change),
+        pupils: near_to(f.pupils, goal.pupils, change),
+        blink: goal.blink
+    }
+}
+
+/// `from`, moved toward `goal` by at most `most`.
+fn near_to(from: f32, goal: f32, most: f32) -> f32 { from + std.f32.clamp(goal - from, -most, most) }
+
+/// The same for degrees, the short way round. The first two are from 0 to 360.
+fn turned(from: f32, goal: f32, most: f32) -> f32 {
+    let way: f32 = goal - from
+    if way > 180.0 { way -= 360.0 }
+    if way < -180.0 { way += 360.0 }
+    let now: f32 = from + std.f32.clamp(way, -most, most)
+    if now < 0.0 { now + 360.0 } else if now >= 360.0 { now - 360.0 } else { now }
+}
+
+/// A ghost's blocks, and the looks that they show.
+struct Cast {
+    looks: [i32; 10]
+    model: Model
+}
+
+/// How fine a step in an expression shows, as a share of its range, and how fine a turn: half a degree.
+const FACE_STEPS: f32 = 16.0
+const TURN_STEPS: f32 = 2.0
+
+fn steps_in(x: f32, steps: f32) -> i32 { std.f32.round(x * steps).to_i32() }
+
+/// Makes a ghost's blocks, unless there are some that look the same, and puts them where it is.
+fn Scene.cast(mut s: Scene, sprites: Sprites, n: u64, skin: u64, p: GhostPose) {
+    let f: Expression = s.faces[n]
+    let mood: i32 = match p.mood {
+        .Frightened => 1,
+        .Eaten => 2,
+        _ => 0
+    }
+    let looks: [i32; 10] = [
+        skin.to_i32() * 3 + mood, p.frame.to_i32(), steps_in(p.body.w, 64.0), if p.heading is .None { 0 } else { 1 },
+        steps_in(f.facing, TURN_STEPS), steps_in(f.across, FACE_STEPS), steps_in(f.up, FACE_STEPS), steps_in(f.lids, FACE_STEPS * 2.0),
+        steps_in(f.slant, FACE_STEPS * 2.0), steps_in(f.pupils, FACE_STEPS * 2.0) * 100 + steps_in(f.blink, FACE_STEPS)
+    ]
+    while s.casts.len() <= n { s.casts.push(Cast { looks: [-1; 10], model: Model.new(0.0, 0.0, 1, 1, 1) }) }
+    if s.casts[n].looks != looks {
+        let face: Expression = Expression {
+            facing: looks[4].to_f32() / TURN_STEPS,
+            across: looks[5].to_f32() / FACE_STEPS,
+            up: looks[6].to_f32() / FACE_STEPS,
+            lids: looks[7].to_f32() / (FACE_STEPS * 2.0),
+            slant: looks[8].to_f32() / (FACE_STEPS * 2.0),
+            pupils: f.pupils,
+            blink: f.blink
+        }
+        s.casts[n] = Cast { looks, model: ghost_model(mut s.food, sprites, skin, p, face) }
+    }
+    let (x, y): (f32, f32) = middle_of(p.body)
+    s.casts[n].model.x = x - (s.casts[n].model.wide / 2).to_f32() * BLOCK
+    s.casts[n].model.y = y - (s.casts[n].model.deep / 2).to_f32() * BLOCK
+}
+
+/// How much of a ghost's flat picture's cover is left, out of 256. The rest of a ghost is thicker, so
+/// this makes it look about as clear. Scared ghosts keep it all: they are white, and more light from
+/// behind would wash them out.
+const GHOST_COVER: u32 = 205
+/// The rows of a ghost's picture that have its mouth, as shares of its height, and how much of its
+/// width the mouth may take.
+const MOUTH_TOP: f32 = 0.5
+const MOUTH_BOTTOM: f32 = 0.79
+const MOUTH_WIDTH: f32 = 0.84
+
+/// A ghost: its flat picture stands on the floor and is turned about its upright axis. What is behind
+/// it shows through, as there. Its eyes and its mouth are on the side it faces.
+fn ghost_model(mut stage: Canvas, sprites: Sprites, skin: u64, p: GhostPose, face: Expression) -> Model {
+    let on_stage: Rect = Rect { x: STAGE, y: STAGE, w: p.body.w * FINE, h: p.body.h * FINE }
+    let radius: f32 = on_stage.w * SCALE / 2.0
+    let ball: f32 = p.eye.w * EYES_SIZE * FINE * SCALE / 2.0
+    let (cx, _): (f32, f32) = middle_of(on_stage)
+    let (x, y): (f32, f32) = middle_of(p.body)
+    let bottom: i32 = std.f32.round((STAGE + on_stage.h) * SCALE).to_i32()
+    let half: i32 = std.f32.ceil(radius + ball * EYES_OUT).to_i32() + 2
+    let tall: i32 = std.f32.ceil(on_stage.h * SCALE).to_i32() + 1
+    let m: Model = Model.new(x - half.to_f32() * BLOCK, y - half.to_f32() * BLOCK, half * 2, half * 2, tall)
+    let (sin, cos): (f32, f32) = sin_cos(face.facing)
+    // How far the body reaches at each height.
+    let reaches: Vec<f32> = Vec.filled<f32>(tall.to_u64(), 0.0)
+    let plain: Vec<u32> = Vec.filled<u32>(m.wide.to_u64(), 0)
+    stage.wipe(STAGE_COLUMNS, STAGE_ROWS)
+    let (shown, cover): (u64, u32) = if p.mood == .Frightened { (FRIGHT_SKIN, 256) } else { (skin, GHOST_COVER) }
+    stage.sprite(sprites, GHOST_SPRITE + shown * GHOST_FRAMES + p.frame, on_stage)
+    let mouth_top: i32 = std.f32.floor((STAGE + on_stage.h * MOUTH_TOP) * SCALE).to_i32()
+    let mouth_bottom: i32 = std.f32.ceil((STAGE + on_stage.h * MOUTH_BOTTOM) * SCALE).to_i32()
+    let lid: Colour = stage.colour_at(offset(std.f32.floor(cx).to_i32(), mouth_top - 1)).lit(LID_LIGHT)
+    for z in 0..tall {
+        let row: i32 = bottom - 1 - z
+        let has_mouth: bool = row >= mouth_top && row < mouth_bottom
+        // Elsewhere around the body, those rows look like the one above them.
+        let plain_row: i32 = if has_mouth { mouth_top - 1 } else { row }
+        let (first, last): (f32, f32) = (half.to_f32(), -half.to_f32())
+        for i in 0..half * 2 {
+            let dx: f32 = (i - half).to_f32() + 0.5
+            if stage.solid_at(std.f32.floor(cx + dx).to_i32(), row).is_none() { continue }
+            first = std.f32.min(first, dx - 0.5)
+            last = dx + 0.5
+        }
+        if last < first { continue }
+        let axis: f32 = (first + last) / 2.0
+        let reach: f32 = (last - first) / 2.0
+        reaches[z.to_u64()] = reach
+        if p.mood == .Eaten { continue }
+        // What the row is made of, from left to right.
+        for i in 0..half * 2 {
+            let column: i32 = std.f32.floor(cx + (i - half).to_f32() + 0.5).to_i32()
+            plain[i.to_u64()] = if stage.solid_at(column, row).is_some() { stage.block_at(offset(column, plain_row), cover) } else { 0 }
+        }
+        for j in 0..half * 2 {
+            let dy: f32 = (j - half).to_f32() + 0.5
+            if dy * dy >= reach * reach { continue }
+            let chord: f32 = std.f32.sqrt(reach * reach - dy * dy)
+            let from: i32 = std.num.max(std.f32.ceil(axis - chord - 0.5).to_i32() + half, 0)
+            let to: i32 = std.num.min(std.f32.floor(axis + chord - 0.5).to_i32() + half + 1, half * 2)
+            m.set_row(from, to, j, z, plain)
+            if !has_mouth { continue }
+            for i in from..to {
+                let dx: f32 = (i - half).to_f32() + 0.5
+                let across: f32 = dx * sin - dy * cos
+                if plain[i.to_u64()] == 0 || dx * cos + dy * sin <= 0.0 || std.f32.max(across, -across) >= radius * MOUTH_WIDTH { continue }
+                let at: u64 = m.index(i, j, z)
+                m.blocks[at] = stage.block_at(offset(std.f32.floor(cx + across).to_i32(), row), cover)
+            }
+        }
+    }
+
+    if p.heading is .None { return m }
+    let up: f32 = (p.body.y + p.body.h - p.eye.y - p.eye.h / 2.0) * SCALE * FINE
+    for eye_x in [p.eye.x, p.other_eye_x] {
+        let socket: Socket = Socket { aside: ((eye_x + p.eye.w / 2.0) * SCALE - x) * FINE, up: up + ball * EYES_HIGHER, ball }
+        if p.mood == .Eaten { m.loose_eye(socket, face, radius) } else { m.eye(socket, face, radius, reaches, lid) }
+    }
+    m
+}
+
+/// A pixel of a picture as a block. `cover`, out of 256, is how much of its own cover is left.
+@inline
+fn Canvas.block_at(c: Canvas, at: u64, cover: u32) -> u32 {
+    c.pixels[at].to_u32() | c.pixels[at + 1].to_u32() << 8 | c.pixels[at + 2].to_u32() << 16 | (c.pixels[at + 3].to_u32() * cover / 256) << 24
+}
+
+/// Where an eye sits: how far right of the middle and how high, and half its width. In blocks.
+@derive(Copy)
+struct Socket {
+    aside: f32
+    up: f32
+    ball: f32
+}
+
+/// How far the middle of an eye stands out from the head, for its size. The rest is inside.
+const EYES_OUT: f32 = 0.2
+/// How much taller than wide an eye is. The player sees it from above, which makes it look round.
+const EYES_TALL: f32 = 1.12
+/// How large they are next to those of the flat picture.
+const EYES_SIZE: f32 = 0.85
+/// How much higher they sit than in the flat picture, for their size, to leave room for the mouth.
+const EYES_HIGHER: f32 = 0.25
+/// How wide the dark rim around an eye is, for the eye's size.
+const RIM: f32 = 0.2
+/// How much an eye sinks where the head curves away, for each block that it does.
+const SINKING: f32 = 0.45
+/// How bright eyelids are next to the body, out of 256.
+const LID_LIGHT: u32 = 176
+
+/// The columns, or rows, no further than `room` from a place that is measured from the middle.
+fn Model.near_middle(m: Model, at: f32, room: f32) -> (i32, i32) {
+    let middle: f32 = (m.wide / 2).to_f32() + at
+    (std.num.max(std.f32.floor(middle - room).to_i32(), 0), std.num.min(std.f32.ceil(middle + room).to_i32(), m.wide))
+}
+
+/// Sets an eye into a ghost's head, along its curve. Where the head curves away from the player, things
+/// show higher; the eye sinks as much, so that it looks round and level.
+fn Model.eye(mut m: Model, at: Socket, face: Expression, radius: f32, reaches: [f32], lid: Colour) {
+    let (sin, cos): (f32, f32) = sin_cos(face.facing)
+    let half: i32 = m.wide / 2
+    let closed: f32 = std.f32.max(face.lids, face.blink)
+    let slant: f32 = face.slant * (1.0 - face.blink)
+    let room: f32 = 0.95 - face.pupils
+    let tall: f32 = at.ball * EYES_TALL
+    let around: f32 = tall * (1.0 + RIM)
+    let sinking: f32 = std.f32.max(sin, 0.0) * SINKING
+    // The columns and rows it can be in, a little generously.
+    let out: f32 = std.f32.sqrt(std.f32.max(radius * radius - at.aside * at.aside, 0.0))
+    let (from_i, to_i): (i32, i32) = m.near_middle(out * cos + at.aside * sin, at.ball * 1.6)
+    let (from_j, to_j): (i32, i32) = m.near_middle(out * sin - at.aside * cos, at.ball * 1.6)
+    for k in std.num.max(std.f32.floor(at.up - around - at.ball * 0.5).to_i32(), 0)..std.num.min(std.f32.ceil(at.up + around).to_i32(), m.tall) {
+        let reach: f32 = reaches[k.to_u64()]
+        let front: f32 = std.f32.sqrt(std.f32.max(reach * reach - at.aside * at.aside, 0.0))
+        let nearest: f32 = std.f32.max(reach - at.ball * 0.6, 0.0)
+        for j in from_j..to_j {
+            let dy: f32 = (j - half).to_f32() + 0.5
+            for i in from_i..to_i {
+                let dx: f32 = (i - half).to_f32() + 0.5
+                if dx * cos + dy * sin <= 0.0 || dx * dx + dy * dy < nearest * nearest { continue }
+                let from_axis: f32 = std.f32.sqrt(dx * dx + dy * dy)
+                let depth: f32 = reach - from_axis
+                // Where on the eye this is, as seen from the front, from -1 to 1.
+                let behind: f32 = front - (dx * cos + dy * sin) * reach / from_axis
+                let high: f32 = (k.to_f32() + 0.5 - at.up + behind * sinking) / tall
+                let wide: f32 = ((dx * sin - dy * cos) * reach / from_axis - at.aside) / at.ball
+                let off: f32 = wide * wide + high * high
+                if off > 1.0 {
+                    let is_rim: bool = depth >= 0.0 && off < (1.0 + RIM) * (1.0 + RIM)
+                    // The other eye may be there already.
+                    if is_rim && m.blocks[m.index(i, j, k)] >> 24 != 255 { m.set(i, j, k, lid, 255) }
+                    continue
+                }
+                if -depth > 0.5 + at.ball * EYES_OUT * std.f32.sqrt(1.0 - off) { continue }
+                let to_nose: f32 = if at.aside < 0.0 { wide } else { -wide }
+                let pupil_x: f32 = wide - face.across * room
+                let pupil_z: f32 = high - face.up * room
+                let glint_x: f32 = pupil_x + face.pupils * 0.4
+                let glint_z: f32 = pupil_z - face.pupils * 0.4
+                let colour: Colour = if high > 1.0 - 2.0 * closed - slant * to_nose {
+                    lid
+                } else if depth > 2.0 || pupil_x * pupil_x + pupil_z * pupil_z > face.pupils * face.pupils {
+                    WHITE
+                } else if face.pupils > 0.4 && glint_x * glint_x + glint_z * glint_z < 0.02 {
+                    WHITE
+                } else {
+                    BLACK
+                }
+                m.set(i, j, k, colour, 255)
+            }
+        }
+    }
+}
+
+/// Adds an eye that has no head around it: a whole ball.
+fn Model.loose_eye(mut m: Model, at: Socket, face: Expression, radius: f32) {
+    let (sin, cos): (f32, f32) = sin_cos(face.facing)
+    let half: i32 = m.wide / 2
+    let out: f32 = std.f32.sqrt(std.f32.max(radius * radius - at.aside * at.aside, 0.0)) - at.ball * 0.5
+    let room: f32 = 0.95 - face.pupils
+    for k in std.num.max(std.f32.floor(at.up - at.ball).to_i32(), 0)..std.num.min(std.f32.ceil(at.up + at.ball).to_i32(), m.tall) {
+        let high: f32 = (k.to_f32() + 0.5 - at.up) / at.ball
+        for j in 0..m.deep {
+            let dy: f32 = (j - half).to_f32() + 0.5
+            for i in 0..m.wide {
+                let dx: f32 = (i - half).to_f32() + 0.5
+                let wide: f32 = (dx * sin - dy * cos - at.aside) / at.ball
+                let ahead: f32 = (dx * cos + dy * sin - out) / at.ball
+                if wide * wide + high * high + ahead * ahead > 1.0 { continue }
+                let pupil_x: f32 = wide - face.across * room
+                let pupil_z: f32 = high - face.up * room
+                let is_pupil: bool = ahead > 0.0 && pupil_x * pupil_x + pupil_z * pupil_z < face.pupils * face.pupils
+                m.set(i, j, k, if is_pupil { BLACK } else { WHITE }, 255)
+            }
+        }
+    }
+}
+
+test "ghosts turn the short way round" {
+    assert turned(0.0, 270.0, 30.0) == 330.0
+    assert turned(330.0, 270.0, 90.0) == 270.0
+    assert turned(270.0, 0.0, 100.0) == 0.0
+    assert turned(90.0, 180.0, 45.0) == 135.0
+}
+
+test "a ghost blinks now and then" {
+    let shut: u64 = 0
+    let open: u64 = 0
+    for step in 0u64..10000 {
+        let blink: f32 = blink_at(step, 1)
+        assert blink >= 0.0 && blink <= 1.0
+        if blink == 1.0 { shut += 1 }
+        if blink == 0.0 { open += 1 }
+    }
+    assert shut > 100 && open > 8000
+}
+
+test "a hunting ghost keeps its eyes on Pac-Man" {
+    let ghost: GhostPose = GhostPose { body: Rect { x: 400.0, y: 400.0, w: 40.0, h: 46.0 }, mood: .Chase, heading: .Some(.Down) }
+    let left: Expression = goal_of(ghost, PacPose { body: Rect { x: 100.0, y: 410.0, w: 40.0, h: 40.0 } }, 90.0, 0, 0)
+    let right: Expression = goal_of(ghost, PacPose { body: Rect { x: 700.0, y: 410.0, w: 40.0, h: 40.0 } }, 90.0, 0, 0)
+    assert left.across < -0.9 && right.across > 0.9
+    // Nearer is angrier.
+    let near: Expression = goal_of(ghost, PacPose { body: Rect { x: 400.0, y: 450.0, w: 40.0, h: 40.0 } }, 90.0, 0, 0)
+    assert near.slant > left.slant && near.up < 0.0
+}

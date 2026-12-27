@@ -1,0 +1,154 @@
+namespace desktop
+
+/// How long a change of loudness takes, so that it does not click.
+const SMOOTHING_MS: f32 = 10.0
+
+/// A channel that is playing.
+struct Voice {
+    sound: u64
+    looping: bool
+    /// Music is decoded as it plays. Effects are kept decoded, and `at` is the place in them.
+    track: Option<Track>
+    /// What was decoded but not played yet, up to `at`.
+    ready: Vec<f32>
+    at: u64
+    loudness: f32
+    wanted_loudness: f32
+    fade: f32
+    fade_step: f32
+    /// Stops when `fade` gets to nothing.
+    leaving: bool
+}
+
+/// Plays what the game's mixer asks for.
+pub struct Speakers {
+    priv folder: str
+    /// The effects at `RATE`, by the number of their sound.
+    priv effects: Vec<Vec<f32>>
+    priv voices: Vec<Option<Voice>>
+    /// How many more samples everything stands still for.
+    priv held: u64
+}
+
+/// Gets every effect ready. One that cannot be read is left silent.
+pub fn Speakers.new(folder: str) -> Speakers needs { std.sys.Fs, std.sys.Stdio, Minimp3 } {
+    let effects: Vec<Vec<f32>> = []
+    for sound in pacman.SOUNDS {
+        effects.push(if sound.file.starts_with("effects/") { read_effect("$folder/${sound.file}") } else { [] })
+    }
+    let voices: Vec<Option<Voice>> = []
+    for _ in pacman.CHANNELS { voices.push(.None) }
+    Speakers { folder: folder.clone(), effects: move effects, voices: move voices, held: 0 }
+}
+
+fn read_effect(path: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Stdio, Minimp3 } {
+    let out: Vec<f32> = []
+    try {
+        let track: Track = Track.open(path)?
+        while !track.ended { track.read(mut out)? }
+    } catch {
+        BadSound { .. } => warn("$path is not a sound this program can play"),
+        std.sys.IoError { kind, .. } => warn("$path: $kind")
+    }
+    out
+}
+
+fn warn(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("pac-man: $what") }
+
+pub fn Speakers.obey(mut s: Speakers, command: pacman.Command) needs { std.sys.Fs, std.sys.Stdio, Minimp3 } {
+    match command {
+        .Play { channel, sound, looping, fade_ms, gain } => {
+            s.voices[channel] = .None
+            let track: Option<Track> = .None
+            if s.effects[sound].is_empty() {
+                let path: str = "${s.folder}/${pacman.SOUNDS[sound].file}"
+                try { track = .Some(Track.open(path)?) } catch {
+                    BadSound { path } => warn("$path is not a sound this program can play"),
+                    std.sys.IoError { path, kind } => warn("$path: $kind")
+                }
+                if track.is_none() { return }
+            }
+            s.voices[channel] = .Some(Voice {
+                sound,
+                looping,
+                track: move track,
+                ready: [],
+                at: 0,
+                loudness: gain,
+                wanted_loudness: gain,
+                fade: if fade_ms > 0 { 0.0 } else { 1.0 },
+                fade_step: if fade_ms > 0 { 1.0 / samples_in(fade_ms) } else { 0.0 },
+                leaving: false
+            })
+        },
+        .FadeOut { channel, ms } => {
+            let .Some(voice) = move std.mem.replace(mut s.voices[channel], .None) else { return }
+            voice.fade_step = 0.0 - voice.fade / samples_in(std.num.max(ms, 1))
+            voice.leaving = true
+            s.voices[channel] = .Some(move voice)
+        },
+        .Halt { channel } => s.voices[channel] = .None,
+        .Gain { channel, gain } => {
+            let .Some(voice) = move std.mem.replace(mut s.voices[channel], .None) else { return }
+            voice.wanted_loudness = gain
+            s.voices[channel] = .Some(move voice)
+        },
+        .Hold { ms } => s.held = std.num.max(s.held, samples_in(ms).to_u64())
+    }
+}
+
+fn samples_in(ms: i64) -> f32 { ms.to_f32() * RATE.to_f32() / 1000.0 }
+
+/// Fills `out` with the next moment of sound, as left and right in turn.
+pub fn Speakers.mix(mut s: Speakers, mut out: [f32]) needs { std.sys.Fs, std.sys.Stdio, Minimp3 } {
+    out.fill(0.0)
+    if s.held > 0 {
+        s.held -= std.num.min(s.held, out.len() / 2)
+        return
+    }
+    for channel in 0..s.voices.len() {
+        let .Some(voice) = move std.mem.replace(mut s.voices[channel], .None) else { continue }
+        if voice.add_to(mut out, s.effects[voice.sound]) { s.voices[channel] = .Some(move voice) }
+    }
+    for sample in mut out { sample = std.f32.clamp(sample, -1.0, 1.0) }
+}
+
+/// Adds a channel's sound to `out`. Returns false once the channel has nothing left to play.
+priv fn Voice.add_to(mut v: Voice, mut out: [f32], effect: [f32]) -> bool needs { std.sys.Fs, std.sys.Stdio, Minimp3 } {
+    let smoothing: f32 = 1.0 - std.f32.exp(-1000.0 / (SMOOTHING_MS * RATE.to_f32()))
+    let from_track: bool = v.track.is_some()
+    for i in 0..out.len() / 2 {
+        if from_track && v.at == v.ready.len() && !v.decode() { return false }
+        if !from_track && v.at == effect.len() {
+            if !v.looping || effect.is_empty() { return false }
+            v.at = 0
+        }
+        v.loudness += (v.wanted_loudness - v.loudness) * smoothing
+        v.fade = std.f32.clamp(v.fade + v.fade_step, 0.0, 1.0)
+        if v.leaving && v.fade == 0.0 { return false }
+        let gain: f32 = v.loudness * v.fade
+        out[i * 2] += gain * (if from_track { v.ready[v.at] } else { effect[v.at] })
+        out[i * 2 + 1] += gain * (if from_track { v.ready[v.at + 1] } else { effect[v.at + 1] })
+        v.at += 2
+    }
+    true
+}
+
+/// Decodes more music, from the start again if it repeats. Returns false if there is no more.
+priv fn Voice.decode(mut v: Voice) -> bool needs { std.sys.Fs, std.sys.Stdio, Minimp3 } {
+    let .Some(track) = move std.mem.replace(mut v.track, .None) else { return false }
+    v.ready.clear()
+    v.at = 0
+    try {
+        track.read(mut v.ready)?
+        if v.ready.is_empty() && v.looping {
+            track = Track.open(track.path)?
+            track.read(mut v.ready)?
+        }
+    } catch {
+        BadSound { path } => warn("$path has changed"),
+        std.sys.IoError { path, kind } => warn("$path: $kind")
+    }
+    v.track = .Some(move track)
+    !v.ready.is_empty()
+}

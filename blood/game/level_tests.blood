@@ -1,0 +1,92 @@
+namespace pacman
+
+/// Clear pictures and letters without a shape, for games that nobody looks at.
+fn blank_assets() -> Assets {
+    // One colour, which is clear, and one row, which is one run of it.
+    let words: Vec<u32> = [0, 0, 1, 0x10000]
+    let clear: Sprite = Sprite { w: 1, h: 1, palette: 0, rows: 1, runs: 3 }
+    let fonts: Vec<Font> = []
+    for _ in FACES {
+        fonts.push(Font { height: 10, glyphs: Vec.filled(256, Glyph {}), ligatures: Map.new(), kerning: Map.new() })
+    }
+    Assets { sprites: Sprites { words: move words, list: Vec.filled(SPRITE_COUNT, clear) }, fonts: Fonts { fonts: move fonts, coverage: [] } }
+}
+
+/// Eats everything on the board at once.
+fn win_level(mut g: Game) {
+    match move std.mem.replace(mut g.screen, .Boot) {
+        .Playing(level) => {
+            for i in 0..level.maze.grid.columns {
+                for j in 0..level.maze.grid.rows {
+                    for spot in 0..SPOTS { level.maze.eat(Cell { i, j }, spot) }
+                }
+            }
+            g.screen = .Playing(move level)
+        },
+        other => g.screen = move other
+    }
+}
+
+/// The stage music that plays, by the level's number modulo `LEVEL_TRACKS`.
+fn stage_music(g: Game) -> Vec<u64> {
+    let playing: Vec<u64> = []
+    for channel in 0..LEVEL_TRACKS {
+        if g.mixer.is_playing(channel) { playing.push(channel) }
+    }
+    playing
+}
+
+test "winning a level leaves only the next level's music playing" {
+    let game: Game = Game.at_level(blank_assets(), Save.new(), 1, .Classic, 0)
+    // Past the jingle and into the music.
+    game.advance(10000)
+    assert stage_music(game) == [0]
+    win_level(mut game)
+    game.advance(20000)
+    let .Some(level) = game.level() else { assert false; return }
+    assert level.number == 1
+    assert stage_music(game) == [1]
+}
+
+test "leaving a level leaves none of its music playing" {
+    for wait in 4600i64..4700 {
+        let game: Game = Game.at_level(blank_assets(), Save.new(), 1, .Classic, 0)
+        game.advance(wait)
+        for key in [Key.Space, Key.Down, Key.Enter] { game.send(.KeyDown(key)) }
+        game.advance(4000)
+        assert stage_music(game).is_empty()
+    }
+}
+
+test "the 3D view changes nothing but the picture" {
+    let flat: Game = Game.at_level(blank_assets(), Save.new(), 7, .Crazy, 20)
+    let solid: Game = Game.at_level(blank_assets(), Save.new(), 7, .Crazy, 20)
+    flat.change_settings(Settings { flat: true })
+    let keys: [Key; 4] = [.Left, .Up, .Right, .Down]
+    for n in 0..150u64 {
+        let key: Key = keys[n * 7 % 4]
+        flat.send(.KeyDown(key))
+        solid.send(.KeyDown(key))
+        flat.advance(100)
+        solid.advance(100)
+        if n % 5 == 0 { solid.draw() }
+        assert flat.frame_count() == solid.frame_count()
+        let .Some(a) = flat.level() else { break }
+        let .Some(b) = solid.level() else { assert false; return }
+        assert a.trace() == b.trace()
+    }
+}
+
+test "a cleared level counts at once, for good" {
+    // Level 2.
+    let game: Game = Game.at_level(blank_assets(), Save.new(), 1, .Classic, 1)
+    game.advance(10000)
+    assert game.save.classic.unlocked == 1
+    game.unsaved = false
+    win_level(mut game)
+    game.advance(20000)
+    assert game.unsaved
+    assert game.save.classic.unlocked == 2
+    let later: Game = Game.new(blank_assets(), Save.decode(game.save.encode())?, 2)
+    assert later.save == game.save
+}

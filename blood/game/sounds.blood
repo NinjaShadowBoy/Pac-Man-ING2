@@ -1,0 +1,116 @@
+namespace pacman
+
+/// A sound file. The game needs its length because some rules wait for a sound to end; the lengths
+/// are those SDL_mixer gave the original.
+pub struct Sound {
+    pub file: str
+    pub title: str = ""
+    pub length_ms: i64 = 0
+}
+
+/// The first `TRACKS` sounds are the music a player can choose from. Levels cycle through the first
+/// `LEVEL_TRACKS` of them.
+pub const TRACKS: u64 = 12
+pub const LEVEL_TRACKS: u64 = 7
+
+pub const NICKY_LARSON: u64 = 7
+const STAGE_SELECT_THEME: u64 = 12
+const LEADERBOARD_THEME: u64 = 13
+const NAME_ENTRY_THEME: u64 = 14
+
+pub const SOUNDS: [Sound; 27] = [
+    Sound { file: "music/toy-box-world.mp3", title: "Toy Box World", length_ms: 99501 },
+    Sound { file: "music/pac-man-world.mp3", title: "Pac-Man World", length_ms: 124213 },
+    Sound { file: "music/city-of-pacopolis.mp3", title: "City of Pacopolis", length_ms: 97890 },
+    Sound { file: "music/green-world.mp3", title: "Green World", length_ms: 117643 },
+    Sound { file: "music/ice-city.mp3", title: "Ice City", length_ms: 119023 },
+    Sound { file: "music/the-forest.mp3", title: "The Forest", length_ms: 116511 },
+    Sound { file: "music/above-the-clouds.mp3", title: "Above the Clouds", length_ms: 119759 },
+    Sound { file: "music/nicky-larson.mp3", title: "Nicky Larson", length_ms: 142176 },
+    Sound { file: "music/buccaneer-beach.mp3", title: "Buccaneer Beach" },
+    Sound { file: "music/demon-slayer.mp3", title: "Demon Slayer" },
+    Sound { file: "music/damso.mp3", title: "Damso" },
+    Sound { file: "music/los-santos.mp3", title: "Los Santos" },
+    Sound { file: "music/stage-select.mp3", length_ms: 28667 },
+    Sound { file: "music/leaderboard.mp3", length_ms: 26907 },
+    Sound { file: "music/name-entry.mp3", length_ms: 28108 },
+    Sound { file: "effects/stage-clear.mp3", length_ms: 5711 },
+    Sound { file: "effects/siren.mp3", length_ms: 383 },
+    Sound { file: "effects/chomp.mp3", length_ms: 105 },
+    Sound { file: "effects/power.mp3", length_ms: 15743 },
+    Sound { file: "effects/hurt.wav", length_ms: 269 },
+    Sound { file: "effects/ghost-eaten.wav", length_ms: 1428 },
+    Sound { file: "effects/death.mp3", length_ms: 1542 },
+    Sound { file: "effects/alarm.mp3", length_ms: 262 },
+    Sound { file: "effects/start.mp3", length_ms: 4667 },
+    Sound { file: "effects/coin.mp3", length_ms: 284 },
+    Sound { file: "effects/type.mp3", length_ms: 487 },
+    Sound { file: "effects/game-over.wav", length_ms: 3004 }
+]
+
+/// Each channel plays one sound at a time. The numbers are the original's; 7 was never used.
+pub const STAGE_CLEAR: u64 = 8
+pub const SIREN: u64 = 9
+pub const EAT: u64 = 10
+pub const POWER: u64 = 11
+pub const HURT: u64 = 12
+pub const GHOST_EATEN: u64 = 13
+pub const DEATH: u64 = 14
+pub const CLICK: u64 = 15
+pub const MENU: u64 = 16
+pub const STAGE_SELECT: u64 = 17
+pub const LEADERBOARD: u64 = 18
+pub const ALARM: u64 = 19
+pub const NAME_ENTRY: u64 = 20
+pub const BEGIN: u64 = 21
+pub const COIN: u64 = 22
+pub const TYPE: u64 = 23
+pub const GAME_OVER: u64 = 24
+
+/// What a channel plays unless told otherwise, how loud out of 128, and which volume slider it obeys.
+@derive(Copy)
+pub struct Channel {
+    pub sound: u64
+    pub loudness: i32
+    pub is_music: bool = false
+}
+
+pub const CHANNELS: [Channel; 25] = [
+    Channel { sound: 0, loudness: 30, is_music: true },
+    Channel { sound: 1, loudness: 30, is_music: true },
+    Channel { sound: 2, loudness: 30, is_music: true },
+    Channel { sound: 3, loudness: 30, is_music: true },
+    Channel { sound: 4, loudness: 30, is_music: true },
+    Channel { sound: 5, loudness: 30, is_music: true },
+    Channel { sound: 6, loudness: 30, is_music: true },
+    Channel { sound: 0, loudness: 0 },
+    Channel { sound: 15, loudness: 70 },
+    Channel { sound: 16, loudness: 50 },
+    Channel { sound: 17, loudness: 25 },
+    Channel { sound: 18, loudness: 120 },
+    Channel { sound: 19, loudness: 50 },
+    Channel { sound: 20, loudness: 70 },
+    Channel { sound: 21, loudness: 80 },
+    Channel { sound: 17, loudness: 25 },
+    Channel { sound: NICKY_LARSON, loudness: 80, is_music: true },
+    Channel { sound: STAGE_SELECT_THEME, loudness: 30, is_music: true },
+    Channel { sound: LEADERBOARD_THEME, loudness: 128, is_music: true },
+    Channel { sound: 22, loudness: 120 },
+    Channel { sound: NAME_ENTRY_THEME, loudness: 128, is_music: true },
+    Channel { sound: 23, loudness: 100 },
+    Channel { sound: 24, loudness: 128 },
+    Channel { sound: 25, loudness: 120 },
+    Channel { sound: 26, loudness: 128 }
+]
+
+/// The channel a level's music plays on.
+pub fn stage_channel(level: i32) -> u64 { level.to_u64() % LEVEL_TRACKS }
+
+test "every channel names a sound with a known length" {
+    for c in CHANNELS {
+        assert c.sound < SOUNDS.len()
+        assert SOUNDS[c.sound].length_ms > 0
+        assert c.loudness >= 0 && c.loudness <= 128
+    }
+    for i in 0..TRACKS { assert !SOUNDS[i].title.is_empty() }
+}

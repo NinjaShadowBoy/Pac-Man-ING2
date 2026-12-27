@@ -1,0 +1,61 @@
+namespace pacman
+
+/// What lines are drawn with.
+@derive(Copy)
+pub enum Paint {
+    Plain(Colour)
+    Rainbow(Ripple)
+}
+
+/// Rings of a rainbow that spread from one place over everything, as if the whole maze were cut out of
+/// one rippling block. A pixel's colour depends only on where it is and when.
+@derive(Copy)
+pub struct Ripple {
+    priv x: f32
+    priv y: f32
+    /// How far the rings have come, as a share of the way to the next one's place.
+    priv moved: f32
+}
+
+/// How far apart two rings of one colour are, in pixels of the flat picture.
+const RIPPLE_WIDTH: f32 = 220.0
+/// How many steps of the game a ring takes to reach the next one's place: 1.4 seconds.
+const RIPPLE_STEPS: u64 = 700
+/// How many colours the rainbow has.
+const HUES: i32 = 48
+
+/// Rings around a place in logical units, at a step of the game.
+fn Ripple.new(x: f32, y: f32, step: u64) -> Ripple {
+    Ripple { x: x * SCALE, y: y * SCALE, moved: (step % RIPPLE_STEPS).to_f32() / RIPPLE_STEPS.to_f32() }
+}
+
+/// Rings around the middle of the board.
+fn Grid.ripple(g: Grid, step: u64) -> Ripple {
+    let first: Rect = g.rect(Cell { i: 0, j: 0 })
+    let last: Rect = g.rect(Cell { i: g.columns - 1, j: g.rows - 1 })
+    Ripple.new((first.x + last.x + last.w) / 2.0, (first.y + last.y + last.h) / 2.0, step)
+}
+
+fn Ripple.colour_at(r: Ripple, x: i32, y: i32) -> Colour {
+    let dx: f32 = x.to_f32() - r.x
+    let dy: f32 = y.to_f32() - r.y
+    let turns: f32 = std.f32.sqrt(dx * dx + dy * dy) / RIPPLE_WIDTH + 1.0 - r.moved
+    hue(std.f32.round(turns * HUES.to_f32()).to_i32() % HUES)
+}
+
+/// One of the rainbow's colours, from red over green and blue back to red.
+fn hue(n: i32) -> Colour { Colour { r: band(n + HUES / 2), g: band(n + HUES / 6), b: band(n - HUES / 6 + HUES) } }
+
+/// How bright one of the three lights is: full for a third of the way round, off for another third.
+fn band(n: i32) -> u8 {
+    let past_peak: i32 = n % HUES - HUES / 2
+    let from_peak: i32 = std.num.max(past_peak, -past_peak)
+    std.num.clamp((HUES / 3 - from_peak) * 255 * 6 / HUES, 0, 255).to_u8()
+}
+
+test "the rainbow goes through all its colours" {
+    assert hue(0) == Colour { r: 255, g: 0, b: 0 }
+    assert hue(HUES / 6) == Colour { r: 255, g: 255, b: 0 }
+    assert hue(HUES / 3) == Colour { r: 0, g: 255, b: 0 }
+    assert hue(HUES * 2 / 3) == Colour { r: 0, g: 0, b: 255 }
+}

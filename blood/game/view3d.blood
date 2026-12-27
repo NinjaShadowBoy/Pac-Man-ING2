@@ -1,0 +1,322 @@
+namespace pacman
+
+const LEFT_PORTAL: Colour = Colour { r: 255, g: 140, b: 255 }
+const RIGHT_PORTAL: Colour = Colour { r: 140, g: 255, b: 255 }
+
+/// How large one step from cell to cell shows where Pac-Man is, in pixels.
+const STEP_SHOWN: f32 = 132.0
+/// How high walls are, for each unit of a cell's size, and how high food is for its width.
+const WALL_RISE: f32 = 0.4
+const FOOD_RISE: f32 = 0.7
+
+/// The flat pictures that the 3D view raises.
+pub struct Scene {
+    /// The walls, as in the flat picture, and clear elsewhere.
+    walls: Canvas
+    /// The food, likewise. Before that, room to draw a character on its own.
+    food: Canvas
+    /// Room to find what shows of a character.
+    names: Canvas
+    /// How each ghost looks, and the step of the game when that was so.
+    faces: Vec<Expression>
+    faced_at: u64
+    /// Each ghost's blocks. They stay until its looks change.
+    casts: Vec<Cast>
+}
+
+/// The largest boards go on below the window. They still have to fit in the flat pictures.
+const BOARD_ROWS: i32 = 1060
+
+pub fn Scene.new() -> Scene { Scene { walls: Canvas.with_rows(BOARD_ROWS), food: Canvas.with_rows(BOARD_ROWS), names: Canvas.with_rows(SCREEN_H), faces: [], faced_at: 0, casts: [] } }
+
+/// How many rows of the flat pictures a board uses.
+fn Grid.flat_rows(g: Grid) -> i32 {
+    let last: Rect = g.rect(Cell { i: 0, j: g.rows - 1 })
+    // The walls are within the gap below the last cell.
+    std.num.min(((last.y + last.h + g.gap.to_f32()) * SCALE).to_i32() + 2, BOARD_ROWS)
+}
+
+/// And how many columns.
+fn Grid.flat_columns(g: Grid) -> i32 {
+    let last: Rect = g.rect(Cell { i: g.columns - 1, j: 0 })
+    std.num.min(((last.x + last.w + g.gap.to_f32()) * SCALE).to_i32() + 2, VIEW_WIDTH)
+}
+
+/// A coloured patch of floor.
+@derive(Copy)
+struct Patch {
+    at: Rect
+    colour: Colour
+}
+
+/// The colour of a flat picture's pixel, unless it is clear.
+@inline
+fn Canvas.solid_at(c: Canvas, x: i32, y: i32) -> Option<Colour> {
+    let at: u64 = offset(x, y)
+    if c.pixels[at + 3] < 128 { return .None }
+    .Some(c.colour_at(at))
+}
+
+/// Where a sprite is drawn before it becomes a character, in logical units: clear of the edges, even
+/// if it is turned. The pixels are then the same wherever the character is.
+const STAGE: f32 = 50.0
+const STAGE_ROWS: i32 = 140
+const STAGE_COLUMNS: i32 = 140
+
+/// The middle of something, in pixels of the flat picture.
+fn middle_of(r: Rect) -> (f32, f32) { ((r.x + r.w / 2.0) * SCALE, (r.y + r.h / 2.0) * SCALE) }
+
+/// Pac-Man stands, but the player looks down on it, so its face is raised to them a little: this many
+/// degrees. Its mouth hides behind it when it goes away from them.
+const RAISED: f32 = 25.0
+/// How thick Pac-Man's skin is, in blocks.
+const SKIN: f32 = 3.0
+/// The inside of its mouth: dark, as the slice is in the flat picture.
+const MOUTH: Colour = Colour { r: 92, g: 56, b: 0 }
+
+fn sin_cos(degrees: f32) -> (f32, f32) {
+    let radians: f32 = degrees * std.f64.PI.to_f32() / 180.0
+    (std.f32.sin(radians), std.f32.cos(radians))
+}
+
+/// Pac-Man: a ball that stands on the floor and turns about its upright axis to where it goes. The
+/// slice for the mouth is the one in its flat picture, all the way through.
+fn pac_model(mut stage: Canvas, sprites: Sprites, p: PacPose) -> Model {
+    let on_stage: Rect = Rect { x: STAGE, y: STAGE, w: p.body.w * FINE, h: p.body.h * FINE }
+    stage.wipe(STAGE_COLUMNS, STAGE_ROWS)
+    stage.sprite(sprites, PAC_SPRITE + p.frame, on_stage)
+    let radius: f32 = on_stage.w * SCALE / 2.0
+    let reach: i32 = std.f32.ceil(radius).to_i32()
+    let size: i32 = reach * 2
+    let (cx, cy): (f32, f32) = middle_of(on_stage)
+    let (x, y): (f32, f32) = middle_of(p.body)
+    let (sin, cos): (f32, f32) = sin_cos(p.angle.to_f32())
+    let (raised_sin, raised_cos): (f32, f32) = sin_cos(RAISED)
+    let inside: f32 = std.f32.max(radius - 2.0, 1.0)
+    let skin: f32 = std.f32.max(radius - SKIN, 0.0)
+    let m: Model = Model.new(x - reach.to_f32() * BLOCK, y - reach.to_f32() * BLOCK, size, size, size)
+    for k in 0..size {
+        let dz: f32 = (k - reach).to_f32() + 0.5
+        for j in 0..size {
+            let dy: f32 = (j - reach).to_f32() + 0.5
+            let room: f32 = radius * radius - dy * dy - dz * dz
+            if room <= 0.0 { continue }
+            let chord: i32 = std.f32.floor(std.f32.sqrt(room) + 0.5).to_i32()
+            // Where that is in the flat picture, seen from Pac-Man's right side: both turns undone, the
+            // last one first.
+            let near: f32 = dy * raised_cos + dz * raised_sin
+            let high: f32 = dz * raised_cos - dy * raised_sin
+            for i in std.num.max(reach - chord, 0)..std.num.min(reach + chord, size) {
+                let dx: f32 = (i - reach).to_f32() + 0.5
+                let from_middle: f32 = dx * dx + dy * dy + dz * dz
+                let ahead: f32 = dx * cos + near * sin
+                // The picture's own edge is soft, and it is no part of the slice.
+                let off: f32 = ahead * ahead + high * high
+                let inward: f32 = if off > inside * inside { inside / std.f32.sqrt(off) } else { 1.0 }
+                let at_x: i32 = std.f32.floor(cx + ahead * inward).to_i32()
+                let at_y: i32 = std.f32.floor(cy - high * inward).to_i32()
+                if stage.solid_at(at_x, at_y).is_none() { continue }
+                m.set(i, j, k, if from_middle > skin * skin { YELLOW } else { MOUTH }, 255)
+            }
+        }
+    }
+    m
+}
+
+/// Raises the flat pictures and puts the characters among them, from the far end to the near one.
+fn Scene.show(s: Scene, mut c: Canvas, e: Eye, grid: Grid, patches: [Patch], mut sights: [Sight]) {
+    c.clear(BLACK)
+    for p in patches {
+        c.patch(e, p.at.x * SCALE, p.at.y * SCALE, (p.at.x + p.at.w) * SCALE, (p.at.y + p.at.h) * SCALE, p.colour)
+    }
+    let wall: f32 = std.f32.round(grid.cell.to_f32() * SCALE * WALL_RISE)
+    let food: f32 = std.f32.max(std.f32.round(grid.food_rect(Cell { i: 0, j: 0 }, CENTRE).w * SCALE * FOOD_RISE), 2.0)
+    let bar: Bar = Bar.new(e)
+    let runs: Vec<Stretch> = []
+    let columns: i32 = grid.flat_columns()
+    for y in 0..grid.flat_rows() {
+        c.raise(mut bar, mut runs, s.walls, columns, y, wall)
+        c.raise(mut bar, mut runs, s.food, columns, y, food)
+        for sight in mut sights {
+            while sight.drawn < sight.ends.len() && sight.y + sight.drawn.to_f32() * BLOCK < (y + 1).to_f32() {
+                c.lay(sight, sight.drawn)
+                sight.drawn += 1
+            }
+        }
+    }
+}
+
+/// Neighbouring pixels of one colour in a row of a flat picture.
+@derive(Copy)
+struct Stretch {
+    from: i32
+    to: i32
+    colour: Colour
+    /// Whether the picture goes on at its left and at its right.
+    joins_left: bool
+    joins_right: bool
+}
+
+/// Finds what is not clear in part of a row.
+fn Canvas.runs(flat: Canvas, y: i32, from: i32, to: i32, mut runs: Vec<Stretch>) {
+    runs.clear()
+    let last_end: i32 = -1
+    let x: i32 = from
+    let alpha: u64 = offset(from, y) + 3
+    while x < to {
+        if flat.pixels[alpha] < 128 {
+            x += 1
+            alpha += 4
+            continue
+        }
+        let first: i32 = x
+        let colour: Colour = flat.colour_at(alpha - 3)
+        while x < to && flat.pixels[alpha] >= 128 && flat.colour_at(alpha - 3) == colour {
+            x += 1
+            alpha += 4
+        }
+        let joins_left: bool = last_end == first
+        if joins_left { runs[runs.len() - 1].joins_right = true }
+        runs.push(Stretch { from: first, to: x, colour, joins_left, joins_right: false })
+        last_end = x
+    }
+}
+
+@inline
+fn Canvas.colour_at(c: Canvas, at: u64) -> Colour { Colour { r: c.pixels[at], g: c.pixels[at + 1], b: c.pixels[at + 2] } }
+
+/// Raises one row of a flat picture.
+fn Canvas.raise(mut c: Canvas, mut bar: Bar, mut runs: Vec<Stretch>, flat: Canvas, columns: i32, y: i32, height: f32) {
+    bar.place(y.to_f32(), 1.0, 0.0, height)
+    if bar.is_off_screen() { return }
+    let e: Eye = bar.eye
+    // What shows is widest at the back of the floor.
+    let half: f32 = MIDDLE_X / bar.back_bottom.scale
+    let from: i32 = std.f32.clamp(e.x - half, 0.0, columns.to_f32()).to_i32()
+    let to: i32 = std.f32.clamp(e.x + half + 1.0, 0.0, columns.to_f32()).to_i32()
+    flat.runs(y, from, to, mut runs)
+    // First the flanks, from the sides inward, and then the tops and fronts that may cover them.
+    for r in runs {
+        if !r.joins_right && r.to.to_f32() < e.x { c.flank(bar, r.to.to_f32(), r.colour.lit(SIDE_LIGHT)) }
+    }
+    for n in 0..runs.len() {
+        let r: Stretch = runs[runs.len() - 1 - n]
+        if !r.joins_left && r.from.to_f32() > e.x { c.flank(bar, r.from.to_f32(), r.colour.lit(SIDE_LIGHT)) }
+    }
+    for r in runs {
+        c.top(bar, r.from.to_f32(), r.to.to_f32(), r.colour)
+        // Fronts show only where the next row toward the viewer leaves them free.
+        let x: i32 = r.from
+        while x < r.to {
+            let first: i32 = x
+            while x < r.to && !is_covered(flat, x, y) { x += 1 }
+            if first < x { c.front(bar, first.to_f32(), x.to_f32(), r.colour.lit(FRONT_LIGHT)) }
+            while x < r.to && is_covered(flat, x, y) { x += 1 }
+        }
+    }
+}
+
+/// Whether the next pixel toward the viewer hides this one's front.
+@inline
+fn is_covered(flat: Canvas, x: i32, y: i32) -> bool { y + 1 < BOARD_ROWS && flat.pixels[offset(x, y + 1) + 3] >= 128 }
+
+/// `draw_carver`, raised. All of the board shows.
+pub fn draw_carver_in_3d(mut c: Canvas, mut s: Scene, assets: Assets, carver: Carver, frame: u64) {
+    let grid: Grid = carver.maze.grid
+    s.walls.wipe(grid.flat_columns(), grid.flat_rows())
+    draw_maze(mut s.walls, assets, carver.maze, false, grid.ripple(frame))
+    s.food.wipe(grid.flat_columns(), grid.flat_rows())
+    let first: Rect = grid.rect(Cell { i: 0, j: 0 })
+    let last: Rect = grid.rect(Cell { i: grid.columns - 1, j: grid.rows - 1 })
+    let whole: Rect = Rect { x: first.x, y: first.y, w: last.x + last.w - first.x, h: last.y + last.h - first.y }
+    let (x, y): (f32, f32) = middle_of(whole)
+    let e: Eye = Eye.at(x, y, WHOLE_SHOWN / (whole.h * SCALE))
+    let nobody: Vec<Sight> = []
+    s.show(mut c, e, grid, [
+        Patch { at: grid.rect(carver.from), colour: Colour { r: 85, g: 85, b: 85 } },
+        Patch { at: grid.rect(carver.at), colour: WHITE }
+    ], mut nobody)
+}
+
+/// How high the board shows when all of it is in view, if it were seen from right above.
+const WHOLE_SHOWN: f32 = 640.0
+
+/// The panel's parts, in the corners of the window.
+fn Hud.in_corners(h: Hud) -> Hud {
+    let left: i32 = -160
+    let right: i32 = 1225
+    let health: Rect = Rect { x: left.to_f32(), y: h.health.y - h.title.y.to_f32() + 25.0, w: h.health.w, h: h.health.h }
+    let rise: i32 = h.high_label.y - 25
+    Hud {
+        title: Point { x: left, y: 25 },
+        health,
+        health_frame: Rect { x: health.x - 5.0, y: health.y - 5.0, w: health.w + 10.0, h: health.h + 10.0 },
+        high_label: Point { x: right, y: h.high_label.y - rise },
+        high: Point { x: right, y: h.high.y - rise },
+        score_label: Point { x: right, y: h.score_label.y - rise },
+        score: Point { x: right, y: h.score.y - rise },
+        lives_label: Point { x: left, y: 870 },
+        lives_x: left.to_f64(),
+        lives_y: 915.0,
+        pause: Point { x: right + 10, y: 820 },
+        pause_line: h.pause_line,
+        popup: h.popup
+    }
+}
+
+/// `draw_level`, raised and seen from behind Pac-Man. It shows the same moment by the same rules.
+pub fn draw_level_in_3d(mut c: Canvas, mut s: Scene, assets: Assets, l: Level, icons: [Frames; 3], frame: u64) {
+    let fonts: view Fonts = assets.fonts
+    let grid: Grid = l.maze.grid
+    let (x, y): (f32, f32) = middle_of(l.pac.pose.body)
+    let e: Eye = Eye.at(x, y, STEP_SHOWN / ((grid.cell + grid.gap).to_f32() * SCALE))
+    let pac: Model = pac_model(mut s.food, assets.sprites, l.pac.pose)
+    let sights: Vec<Sight> = [pac.sight(e, mut s.names)]
+    s.liven(l.ghosts, l.pac.pose, frame)
+    for n in 0..l.ghosts.len() {
+        let body: Rect = l.ghosts[n].pose.body
+        let (ghost_x, ghost_y): (f32, f32) = middle_of(body)
+        if e.misses(ghost_x, ghost_y, body.h * SCALE) { continue }
+        s.cast(assets.sprites, n, l.ghosts[n].skin, l.ghosts[n].pose)
+        sights.push(s.casts[n].model.sight(e, mut s.names))
+    }
+    s.walls.wipe(grid.flat_columns(), grid.flat_rows())
+    draw_maze(mut s.walls, assets, l.maze, false, grid.ripple(frame))
+    s.food.wipe(grid.flat_columns(), grid.flat_rows())
+    draw_food(mut s.food, assets.sprites, l.maze)
+
+    let patches: Vec<Patch> = []
+    if l.portals.left { patches.push(Patch { at: grid.left_portal(), colour: LEFT_PORTAL }) }
+    if l.portals.right { patches.push(Patch { at: grid.right_portal(), colour: RIGHT_PORTAL }) }
+    s.show(mut c, e, grid, patches, mut sights)
+
+    let hud: Hud = l.hud.in_corners()
+    c.use_whole_width(true)
+    c.shade(Rect { x: hud.title.x.to_f32() - 15.0, y: 10.0, w: fonts.measure(.Joystix50, level_title(l.mode, l.number)).w.to_f32() + 30.0, h: hud.health_frame.y + hud.health_frame.h })
+    c.shade(Rect { x: hud.high.x.to_f32() - 15.0, y: 10.0, w: 400.0, h: hud.score.y.to_f32() + 50.0 })
+    c.shade(Rect { x: hud.lives_x.to_f32() - 15.0, y: hud.lives_label.y.to_f32() - 10.0, w: 215.0, h: 200.0 })
+    draw_scores(mut c, fonts, l, hud)
+    draw_lives(mut c, assets, l, hud, icons, grid.ripple(frame))
+    if l.paused is .Some(chosen) {
+        c.shade(Rect { x: hud.pause.x.to_f32() - 25.0, y: hud.pause.y.to_f32() - 15.0, w: 400.0, h: 300.0 })
+        draw_pause_menu(mut c, fonts, hud, chosen)
+    }
+    for at in l.popups {
+        // Over the head of the ghost that was eaten.
+        let size: Size = hud.popup
+        let there: Edge = e.edge((at.y + size.h).to_f32() * SCALE, l.pac.pose.body.h * SCALE * 1.2)
+        let across: f32 = e.column((at.x + size.w / 2).to_f32() * SCALE, there.scale)
+        let (px, py): (f64, f64) = to_logical(across.to_f64(), there.row.to_f64())
+        c.text(fonts, .Joystix15, POPUP, Point { x: px.to_i32() - size.w / 2, y: py.to_i32() - size.h }, Colour { r: 0, g: 255, b: 255 })
+    }
+    c.use_whole_width(false)
+}
+
+test "every board fits in the flat pictures" {
+    for level in 0..LAST_LEVEL + 1 {
+        let g: Grid = random_board(level)
+        let last: Rect = g.rect(Cell { i: 0, j: g.rows - 1 })
+        assert (last.y + last.h + g.gap.to_f32()) * SCALE + 2.0 < BOARD_ROWS.to_f32()
+        assert g.flat_columns() < VIEW_WIDTH
+    }
+}

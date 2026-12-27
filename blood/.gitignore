@@ -1,0 +1,4 @@
+.blood/
+web/assets.bin
+web/pacman.wasm
+build/

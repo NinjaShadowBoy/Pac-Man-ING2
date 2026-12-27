@@ -1,0 +1,171 @@
+namespace desktop
+
+/// Everything is played at this rate, in stereo. The sound server turns it into what the device wants.
+const RATE: u64 = 48000
+
+/// How much of a file is read at a time, and how much a frame of MP3 and the header after it can need.
+const READ_BYTES: u64 = 65536
+const LOOKAHEAD: u64 = 8192
+
+enum Coding {
+    Mp3(Mp3)
+    /// 16-bit samples, for so many channels.
+    Wav { channels: u64 }
+}
+
+struct BadSound {
+    path: str
+}
+
+/// A sound file, decoded as it is played.
+struct Track {
+    path: str
+    size: u64
+    /// Bytes read but not decoded yet, and where the next ones are in the file.
+    bytes: Vec<u8>
+    used: u64
+    next: u64
+    coding: Coding
+    resampler: Resampler
+    /// How many samples to leave out first, and how many there are after that.
+    skip: u64
+    left: u64
+    ended: bool
+}
+
+/// Reads part of a file. It is opened and closed each time, so a track holds nothing that has to be
+/// given back.
+fn read_part(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, at, len)?
+}
+
+fn Track.open(path: str) -> Track needs { std.sys.Fs, Minimp3 } fails { std.sys.IoError, BadSound } {
+    let size: u64 = std.sys.Fs.stat(path)?.len
+    let head: Vec<u8> = read_part(path, 0, std.num.min(size, 12))?
+    if head.len() == 12 && head[0..4] == std.bytes.of_str("RIFF") { return Track.open_wav(path, size)? }
+    let at: u64 = std.num.min(id3_bytes(head), size)
+    let start: Mp3Start = read_mp3_start(read_part(path, at, std.num.min(size - at, 512))?, at)
+    let track: Track = Track {
+        path: path.clone(),
+        size,
+        bytes: [],
+        used: 0,
+        next: std.num.min(start.at, size),
+        coding: .Mp3(Mp3.new()),
+        resampler: Resampler.new(RATE, RATE),
+        skip: start.skip,
+        left: start.length ?? std.u64.MAX,
+        ended: false
+    }
+    track.fill()?
+    // The first frame tells the rate. Its sound is decoded again when the track is played.
+    let taster: Mp3 = Mp3.new()
+    let (_, samples, info): (u64, u64, FrameInfo) = taster.next(track.bytes)
+    if samples == 0 { fail BadSound { path: path.clone() } }
+    track.resampler = Resampler.new(info.hz.to_u64(), RATE)
+    track
+}
+
+priv fn Track.open_wav(path: str, size: u64) -> Track needs { std.sys.Fs } fails { std.sys.IoError, BadSound } {
+    let head: Vec<u8> = read_part(path, 0, std.num.min(size, 4096))?
+    let channels: u64 = 0
+    let hz: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= head.len() {
+        let name: view [u8] = head[at..at + 4]
+        let len: u64 = std.bytes.load_u32_le(head, at + 4).to_u64()
+        at += 8
+        if name == std.bytes.of_str("data") {
+            if channels == 0 || channels > 2 || hz == 0 { break }
+            let end: u64 = std.num.min(at + len, size)
+            return Track {
+                path: path.clone(),
+                size: end,
+                bytes: [],
+                used: 0,
+                next: at,
+                coding: .Wav { channels },
+                resampler: Resampler.new(hz, RATE),
+                skip: 0,
+                left: (end - at) / (channels * 2),
+                ended: false
+            }
+        }
+        if name == std.bytes.of_str("fmt ") && at + 16 <= head.len() {
+            let is_pcm: bool = std.bytes.load_u16_le(head, at) == 1 && std.bytes.load_u16_le(head, at + 14) == 16
+            if !is_pcm { break }
+            channels = std.bytes.load_u16_le(head, at + 2).to_u64()
+            hz = std.bytes.load_u32_le(head, at + 4).to_u64()
+        }
+        at += len + len % 2
+    }
+    fail BadSound { path: path.clone() }
+}
+
+/// Makes sure that the next frame has been read whole, if the file goes on that far.
+priv fn Track.fill(mut t: Track) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.bytes.len() - t.used >= LOOKAHEAD || t.next == t.size { return }
+    let more: u64 = std.num.min(READ_BYTES, t.size - t.next)
+    let bytes: Vec<u8> = t.bytes.slice(t.used, t.bytes.len())
+    bytes.push_bytes(read_part(t.path, t.next, more)?)
+    t.bytes = move bytes
+    t.used = 0
+    t.next += more
+}
+
+/// Appends more of the sound to `out`, as left and right in turn. Adds nothing once it has ended.
+fn Track.read(mut t: Track, mut out: Vec<f32>) needs { std.sys.Fs, Minimp3 } fails { std.sys.IoError } {
+    let before: u64 = out.len()
+    while out.len() == before && !t.ended {
+        t.fill()?
+        let frame: Vec<f32> = t.decode()
+        let samples: u64 = frame.len() / 2
+        let from: u64 = std.num.min(t.skip, samples)
+        let to: u64 = from + std.num.min(t.left, samples - from)
+        for i in from..to { t.resampler.push(frame[i * 2], frame[i * 2 + 1]) }
+        t.skip -= from
+        t.left -= to - from
+        if t.left == 0 || (samples == 0 && t.next == t.size) {
+            t.resampler.finish()
+            t.ended = true
+        }
+        t.resampler.pull(mut out)
+    }
+}
+
+/// Decodes the next piece, as left and right in turn. Nothing comes out of bytes that are not sound.
+priv fn Track.decode(mut t: Track) -> Vec<f32> needs { Minimp3 } {
+    let out: Vec<f32> = []
+    match t.coding {
+        .Mp3(_) => (),
+        .Wav { channels } => {
+            let each: u64 = channels * 2
+            let samples: u64 = std.num.min((t.bytes.len() - t.used) / each, 1024)
+            for i in 0..samples {
+                let at: u64 = t.used + i * each
+                out.push(from_i16(t.bytes, at))
+                out.push(from_i16(t.bytes, at + each - 2))
+            }
+            t.used += samples * each
+            return out
+        }
+    }
+    match move std.mem.replace(mut t.coding, .Wav { channels: 2 }) {
+        .Mp3(decoder) => {
+            let (used, samples, info): (u64, u64, FrameInfo) = decoder.next(t.bytes[t.used..t.bytes.len()])
+            let channels: u64 = std.num.max(info.channels, 1).to_u64()
+            for i in 0..samples {
+                out.push(decoder.pcm[i * channels])
+                out.push(decoder.pcm[i * channels + channels - 1])
+            }
+            t.used += used
+            t.coding = .Mp3(move decoder)
+        },
+        other => t.coding = move other
+    }
+    out
+}
+
+fn from_i16(bytes: [u8], at: u64) -> f32 { std.bytes.load_i16_le(bytes, at).to_f32() / 32768.0 }

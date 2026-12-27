@@ -2,7 +2,9 @@
 
 A Pac-Man game I built in C with SDL2 for an ING2 school project. Instead of reusing a fixed map, every level generates a fresh random maze: eat the dots, dodge the ghosts, and try to climb the high-score table (stored in `data/`).
 
-Play it online: [pacman.alexabena.me](https://pacman.alexabena.me)
+Play it online: [ninjashadowboy.github.io/Pac-Man-ING2](https://ninjashadowboy.github.io/Pac-Man-ING2/)
+
+The online version is a rewrite in Blood, with a 3D view. Its source is in [`blood/`](blood/README.md); the rest of this page is about the C version.
 
 ## Controls
 

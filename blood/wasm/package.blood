@@ -1,0 +1,8 @@
+/// The game as a WebAssembly module: nothing but the calls the page makes.
+Package {
+    name: "wasm"
+    version: "1.0.0"
+    caps: []
+    ffi: Ffi { symbols: ["pac_*"] }
+    deps: [Dep { name: "pacman" }]
+}

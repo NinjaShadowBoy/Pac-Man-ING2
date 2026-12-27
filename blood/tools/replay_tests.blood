@@ -1,0 +1,31 @@
+namespace tools.replay
+
+/// Plays a script from `tools/golden` for 15000 frames and sums up everything that happened: every
+/// position to the last bit, every score, every sound. The sums below come from runs that were
+/// compared line by line with the original C game.
+fn sum_of(name: str, level: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadInput, pacman.BadAssets } {
+    let script: Vec<Timed> = read_script(std.sys.Fs.read_text("tools/golden/$name.txt")?)?
+    let assets: pacman.Assets = pacman.Assets.read(std.sys.Fs.read("web/assets.bin")?)?
+    let options: Options = Options { level: level.clone(), frames: 15000 }
+    let game: pacman.Game = open_game(move assets, pacman.Save.new(), options)?
+    fnv(play(mut game, script, options, "")?)
+}
+
+@overflow(wrap)
+fn fnv(text: str) -> u64 {
+    let sum: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() { sum = (sum ^ text.byte(i).to_u64()) * 0x100000001b3 }
+    sum
+}
+
+test "a classic level plays exactly like the original" {
+    provide { std.sys.Host } { assert sum_of("classic-4", "classic:4")? == 5855054372426299131 }
+}
+
+test "a random level plays exactly like the original" {
+    provide { std.sys.Host } { assert sum_of("random-6", "random:6")? == 18315044052317749185 }
+}
+
+test "a crazy level plays exactly like the original" {
+    provide { std.sys.Host } { assert sum_of("crazy-9", "crazy:9")? == 2786912719281286607 }
+}

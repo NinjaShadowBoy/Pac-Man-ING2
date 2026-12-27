@@ -1,0 +1,10 @@
+/// Programs for working on the game: they are not part of it.
+Package {
+    name: "tools"
+    version: "1.0.0"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "pacman" }
+        Dep { name: "image", source: .Blood }
+    ]
+}

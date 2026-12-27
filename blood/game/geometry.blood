@@ -1,0 +1,44 @@
+namespace pacman
+
+/// A rectangle in 32-bit floats, in the game's 1400 x 1000 logical units.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32
+    pub y: i32
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0.0 || r.h <= 0.0 }
+
+pub fn Rect.area(r: Rect) -> f32 { r.w * r.h }
+
+/// The common part of two rectangles. When they are apart the sides come out negative, which
+/// `is_empty` reports; an empty input gives a zero rectangle.
+pub fn Rect.overlap(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() || b.is_empty() { return Rect {} }
+    let x: f32 = std.f32.max(a.x, b.x)
+    let y: f32 = std.f32.max(a.y, b.y)
+    Rect {
+        x,
+        y,
+        w: std.f32.min(a.x + a.w, b.x + b.w) - x,
+        h: std.f32.min(a.y + a.h, b.y + b.h) - y
+    }
+}
+
+pub fn Rect.touches(a: Rect, b: Rect) -> bool { !a.overlap(b).is_empty() }
+
+test "rectangles overlap only when they share area" {
+    let a: Rect = Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+    assert a.overlap(Rect { x: 6.0, y: 7.0, w: 10.0, h: 10.0 }) == Rect { x: 6.0, y: 7.0, w: 4.0, h: 3.0 }
+    assert a.touches(Rect { x: 9.0, y: 9.0, w: 1.0, h: 1.0 })
+    assert !a.touches(Rect { x: 10.0, y: 0.0, w: 5.0, h: 5.0 })
+    assert !a.touches(Rect { x: 1.0, y: 1.0 })
+}

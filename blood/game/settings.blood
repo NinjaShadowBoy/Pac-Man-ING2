@@ -1,0 +1,65 @@
+namespace pacman
+
+/// Volumes are percentages. At 100 everything is as loud as in the original.
+pub const VOLUME_STEP: i32 = 10
+
+/// What the player can change, kept between visits.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Settings {
+    pub master: i32 = 100
+    pub music: i32 = 100
+    pub effects: i32 = 100
+    pub muted: bool = false
+    /// The music for every level, or none to let each level have its own.
+    pub level_track: Option<u64> = .None
+    pub menu_track: u64 = NICKY_LARSON
+    /// Shows the levels as the original did. Otherwise their pictures are raised into blocks and the
+    /// view follows Pac-Man. The rules do not know about it. Saves from when 2D was the default have
+    /// `in_3d` instead, which is not read, so they open in 3D.
+    pub flat: bool = false
+}
+
+/// The same settings with anything out of range put back in range.
+pub fn Settings.repaired(s: Settings) -> Settings {
+    Settings {
+        master: std.num.clamp(s.master, 0, 100),
+        music: std.num.clamp(s.music, 0, 100),
+        effects: std.num.clamp(s.effects, 0, 100),
+        muted: s.muted,
+        level_track: match s.level_track {
+            .Some(t) if t < TRACKS => .Some(t),
+            _ => .None
+        },
+        menu_track: if s.menu_track < TRACKS { s.menu_track } else { NICKY_LARSON },
+        flat: s.flat
+    }
+}
+
+pub fn Settings.track_for(s: Settings, level: i32) -> u64 { s.level_track ?? stage_channel(level) }
+
+/// How loud a channel plays, from 0 to 1.
+pub fn Settings.gain(s: Settings, channel: u64) -> f32 {
+    if s.muted { return 0.0 }
+    let c: Channel = CHANNELS[channel]
+    let group: i32 = if c.is_music { s.music } else { s.effects }
+    (c.loudness * s.master * group).to_f32() / 1_280_000.0
+}
+
+test "volumes scale the original loudness and mute silences it" {
+    let s: Settings = Settings {}
+    assert s.gain(GAME_OVER) == 1.0
+    assert Settings { master: 50, music: 50, ..s }.gain(LEADERBOARD) == 0.25
+    assert Settings { music: 0, ..s }.gain(GAME_OVER) == 1.0
+    assert Settings { muted: true, ..s }.gain(GAME_OVER) == 0.0
+}
+
+test "a level has its own music until the player chooses" {
+    let s: Settings = Settings {}
+    assert s.track_for(0) == 0 && s.track_for(8) == 1
+    assert Settings { level_track: .Some(9), ..s }.track_for(3) == 9
+}
+
+test "damaged settings are repaired" {
+    let bad: Settings = Settings { master: 900, music: -5, level_track: .Some(99), menu_track: 50 }
+    assert bad.repaired() == Settings { music: 0 }
+}

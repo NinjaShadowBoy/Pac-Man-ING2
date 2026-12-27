@@ -1,0 +1,71 @@
+namespace pacman
+
+fn test_board(seed: u64, level: i32) -> Maze {
+    let rng: Rng = Rng.new(seed)
+    let carver: Carver = Carver.new(Grid.new(10 + level / 2, 11 + level / 2, 30.0), mut rng)
+    Carver.finish(move carver, mut rng)
+}
+
+fn unreachable_food(m: Maze) -> i32 {
+    let far: Vec<i32> = m.distances(m.grid.start())
+    let lost: i32 = 0
+    for i in 0..m.grid.columns {
+        for j in 0..m.grid.rows {
+            let c: Cell = Cell { i, j }
+            for spot in 0..SPOTS {
+                if m.food_at(c, spot) != .None && far[(i * m.grid.rows + j).to_u64()] < 0 { lost += 1 }
+            }
+        }
+    }
+    lost
+}
+
+test "the classic board matches the original's food count and passages" {
+    let m: Maze = Maze.classic(48.0)
+    assert m.food_left == 334
+    assert unreachable_food(m) == 0
+    assert m.links(Cell { i: 0, j: 0 }) == open("RD")
+    assert m.links(Cell { i: 0, j: 5 }) == open("R")
+    assert m.links(Cell { i: 0, j: 4 }) == open("LR")
+    assert m.is_isolated(Cell { i: 1, j: 1 })
+    assert m.is_isolated(Cell { i: 1, j: -1 })
+}
+
+test "every random board can be cleared" {
+    for level in 0i32..30 {
+        for seed in 0u64..12 {
+            let m: Maze = test_board(seed, level)
+            assert m.food_left > 0
+            assert unreachable_food(m) == 0
+        }
+    }
+}
+
+test "both cells of an edge agree about it" {
+    let m: Maze = test_board(3, 9)
+    for i in 0..m.grid.columns - 1 {
+        for j in 0..m.grid.rows - 1 {
+            let c: Cell = Cell { i, j }
+            assert m.is_open(c, .Right) == m.is_open(c.step(.Right), .Left)
+            assert m.is_open(c, .Down) == m.is_open(c.step(.Down), .Up)
+        }
+    }
+}
+
+test "the way to a cell starts next door, and there is none to a siding" {
+    let m: Maze = Maze.classic(48.0)
+    let from: Cell = Cell { i: 0, j: 0 }
+    assert m.first_step(from, Cell { i: 0, j: 2 }) == .Some(Cell { i: 0, j: 1 })
+    assert m.first_step(from, from) == .None
+    assert m.first_step(from, Cell { i: 0, j: 4 }) == .None
+    assert m.first_step(from, Cell { i: 0, j: -1 }) == .None
+}
+
+test "the light spreads one cell a frame and the portals are always lit" {
+    let m: Maze = Maze.classic(48.0)
+    assert m.is_lit(Cell { i: 0, j: 5 })
+    assert !m.is_lit(Cell { i: 0, j: 0 })
+    m.flashing = true
+    m.spread_light()
+    assert m.is_lit(Cell { i: 0, j: 0 }) && m.is_lit(Cell { i: 0, j: 1 }) && !m.is_lit(Cell { i: 0, j: 2 })
+}

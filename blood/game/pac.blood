@@ -1,0 +1,213 @@
+namespace pacman
+
+/// A looping animation.
+@derive(Copy)
+pub struct Frames {
+    pub at: u64 = 0
+    priv since: i64 = 0
+}
+
+/// Shows the next frame once more than `period` ms have passed.
+pub fn Frames.advance(mut f: Frames, now: i64, period: i64, count: u64) {
+    if now - f.since > period {
+        f.at += 1
+        f.since = now
+    }
+    if f.at >= count { f.at = 0 }
+}
+
+pub const PAC_FRAMES: u64 = 9
+const PAC_FRAME_MS: i64 = 20
+
+/// Pac-Man as last drawn. Collisions use this too: the original tested what was on the screen.
+@derive(Copy)
+pub struct PacPose {
+    pub body: Rect = Rect {}
+    pub angle: f64 = 0.0
+    pub frame: u64 = 0
+}
+
+pub struct Pac {
+    pub x: f64
+    pub y: f64
+    pub size: f64
+    /// Health is size: between `min_size`, where Pac-Man dies, and `full_size`.
+    pub full_size: f64
+    pub min_size: f64
+    /// What a ghost's hit is worth, twice over.
+    pub bite: f64
+    pub speed: f64
+    pub angle: f64
+    pub target_angle: f64
+    /// None until the first arrow key.
+    pub moving: Option<Heading>
+    pub cell: Cell
+    pub powered: bool
+    pub frames: Frames
+    pub pose: PacPose
+    priv moved_at: i64
+}
+
+/// `bites` scales how much a hit costs; it depends on the mode. `target_angle` is what Pac-Man was
+/// turning to in the level before, which the original carried over.
+pub fn Pac.new(size: f64, level: i32, bites: f64, target_angle: f64, now: i64) -> Pac {
+    let min_size: f64 = size * 0.5
+    Pac {
+        x: 10.0,
+        y: 10.0,
+        size,
+        full_size: size,
+        min_size,
+        bite: (size - min_size) / (15 - level / 3).to_f64() * bites,
+        speed: (3.5 + level.to_f64() * 0.20) * size,
+        angle: 0.0,
+        target_angle,
+        moving: .None,
+        cell: Cell { i: 0, j: 0 },
+        powered: false,
+        frames: Frames { since: now },
+        pose: PacPose {},
+        moved_at: now
+    }
+}
+
+/// The way Pac-Man faces, for the ghosts that aim ahead of it.
+pub fn Pac.facing(p: Pac) -> Heading { p.moving ?? Heading.Right }
+
+pub fn Pac.place(mut p: Pac, grid: Grid, cell: Cell) {
+    let at: Rect = grid.rect(cell)
+    p.cell = cell
+    p.x = (at.x + 5.0).to_f64()
+    p.y = (at.y + 5.0).to_f64()
+}
+
+/// Fixes how Pac-Man looks in the frame being made.
+pub fn Pac.strike_pose(mut p: Pac, now: i64) {
+    p.frames.advance(now, PAC_FRAME_MS, PAC_FRAMES)
+    let side: f32 = p.size.to_f32()
+    p.pose = PacPose {
+        body: Rect { x: p.x.to_f32(), y: p.y.to_f32(), w: side, h: side },
+        angle: p.angle,
+        frame: p.frames.at
+    }
+}
+
+/// Which portals show in this frame: each does while someone stands in its cell.
+@derive(Copy, Eq, Show)
+pub struct Portals {
+    pub left: bool = false
+    pub right: bool = false
+}
+
+/// The strip behind a portal cell that sends whoever touches it to the other side.
+pub fn Grid.left_portal(g: Grid) -> Rect {
+    let at: Rect = g.rect(Cell { i: 0, j: g.middle() })
+    Rect { x: (at.x.to_f64() - g.gap).to_f32(), y: at.y, w: (g.gap / 2.0).to_f32(), h: g.cell.to_f32() }
+}
+
+pub fn Grid.right_portal(g: Grid) -> Rect {
+    let at: Rect = g.rect(Cell { i: g.columns - 1, j: g.middle() })
+    Rect { x: ((at.x + at.w).to_f64() + g.gap / 2.0).to_f32(), y: at.y, w: (g.gap / 2.0).to_f32(), h: g.cell.to_f32() }
+}
+
+/// Where someone comes out of the portals. Coming out on the right takes the place in which their
+/// right side is at `right_edge`; Pac-Man and the ghosts work that out with different precision.
+pub fn Grid.right_exit(g: Grid, flush: f64) -> f64 { flush + g.gap / 2.0 - 2.0 }
+
+pub fn Grid.right_edge(g: Grid) -> f32 {
+    let at: Rect = g.rect(Cell { i: g.columns - 1, j: g.middle() })
+    at.x + at.w
+}
+
+pub fn Grid.left_exit(g: Grid) -> f64 {
+    g.corner(Cell { i: 0, j: g.middle() }).x.to_f64() - g.gap / 2.0 + 2.0
+}
+
+/// The y that centres something `height` tall in a cell.
+pub fn Grid.centred_y(g: Grid, c: Cell, height: f64) -> f64 {
+    let at: Rect = g.rect(c)
+    (at.y + at.h / 2.0).to_f64() - height / 2.0
+}
+
+/// Longest time one move can cover, so that a slow frame cannot carry Pac-Man through a wall.
+const PAC_LONGEST_MOVE: f64 = 0.01
+const FAR_AWAY: f64 = 100_000_000.0
+
+/// Moves and turns Pac-Man, keeping it between its cell's walls.
+pub fn Pac.walk(mut p: Pac, maze: Maze, now: i64) -> Portals {
+    let g: Grid = maze.grid
+    let dt: f64 = std.f64.min((now - p.moved_at).to_f64() / 1000.0, PAC_LONGEST_MOVE)
+    p.moved_at = now
+    let step: f64 = dt * p.speed
+    let body: Rect = p.pose.body
+    let links: Links = maze.links(p.cell)
+    let room: Rect = g.rect(p.cell)
+    // Whole pixels, like the original's integers.
+    let left: f64 = std.f64.trunc(body.x.to_f64())
+    let right: f64 = std.f64.trunc((body.x + body.w).to_f64())
+    let top: f64 = std.f64.trunc(body.y.to_f64())
+    let bottom: f64 = std.f64.trunc((body.y + body.h).to_f64())
+    let min_x: f64 = if links.left { -1.0 } else { std.f64.trunc(room.x.to_f64()) }
+    let max_x: f64 = if links.right { FAR_AWAY } else { std.f64.trunc((room.x + room.w).to_f64()) }
+    let min_y: f64 = if links.up { -1.0 } else { std.f64.trunc(room.y.to_f64()) }
+    let max_y: f64 = if links.down { FAR_AWAY } else { std.f64.trunc((room.y + room.h).to_f64()) }
+
+    let seen: Portals = Portals {}
+    if p.cell == (Cell { i: 0, j: g.middle() }) {
+        seen.left = true
+        min_x -= 50.0
+        if body.touches(g.left_portal()) {
+            p.cell = Cell { i: g.columns - 1, j: g.middle() }
+            p.x = g.right_exit(g.right_edge().to_f64() - p.size)
+            p.y = g.centred_y(p.cell, p.size)
+        }
+    }
+    if p.cell == (Cell { i: g.columns - 1, j: g.middle() }) {
+        seen.right = true
+        max_x += 50.0
+        if body.touches(g.right_portal()) {
+            p.cell = Cell { i: 0, j: g.middle() }
+            p.x = g.left_exit()
+            p.y = g.centred_y(p.cell, p.size)
+        }
+    }
+
+    match p.moving {
+        .Some(.Left) if left - step > min_x => p.x -= step,
+        .Some(.Right) if right + step < max_x => p.x += step,
+        .Some(.Up) if top - step > min_y => p.y -= step,
+        .Some(.Down) if bottom + step < max_y => p.y += step,
+        _ => ()
+    }
+    p.turn(dt)
+
+    // Ease away from a wall when touching it.
+    if p.x < min_x + 1.0 { p.x += step }
+    if p.x + body.w.to_f64() > max_x - 1.0 { p.x -= step }
+    if p.y < min_y + 1.0 { p.y += step }
+    if p.y + body.h.to_f64() > max_y - 1.0 { p.y -= step }
+    seen
+}
+
+/// Turns toward the way Pac-Man is moving, the short way round.
+priv fn Pac.turn(mut p: Pac, dt: f64) {
+    match p.moving {
+        .Some(.Left) => p.target_angle = if p.angle < 0.0 { -180.0 } else { 180.0 },
+        .Some(.Right) => p.target_angle = 0.0,
+        .Some(.Up) => {
+            if p.target_angle == 180.0 { p.angle = -180.0 }
+            p.target_angle = -90.0
+        },
+        .Some(.Down) => {
+            if p.target_angle == -180.0 { p.angle = 180.0 }
+            p.target_angle = 90.0
+        },
+        .None => ()
+    }
+    let turn: f64 = 120.0 * p.speed / p.size * dt
+    if p.angle > p.target_angle {
+        p.angle -= turn
+    } else if p.angle < p.target_angle {
+        p.angle += turn
+    }
+}

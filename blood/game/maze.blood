@@ -1,0 +1,560 @@
+namespace pacman
+
+/// A cell's column and row, from the top left.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub i: i32
+    pub j: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Heading {
+    Up
+    Right
+    Down
+    Left
+}
+
+pub const HEADINGS: [Heading; 4] = [.Up, .Right, .Down, .Left]
+
+pub fn Heading.opposite(h: Heading) -> Heading {
+    match h {
+        .Up => .Down,
+        .Right => .Left,
+        .Down => .Up,
+        .Left => .Right
+    }
+}
+
+pub fn Cell.step(c: Cell, h: Heading) -> Cell {
+    match h {
+        .Up => Cell { i: c.i, j: c.j - 1 },
+        .Right => Cell { i: c.i + 1, j: c.j },
+        .Down => Cell { i: c.i, j: c.j + 1 },
+        .Left => Cell { i: c.i - 1, j: c.j }
+    }
+}
+
+/// Which of a cell's four sides are open.
+@derive(Copy, Eq, Show)
+pub struct Links {
+    pub up: bool = false
+    pub right: bool = false
+    pub down: bool = false
+    pub left: bool = false
+}
+
+pub fn Links.has(l: Links, h: Heading) -> bool {
+    match h {
+        .Up => l.up,
+        .Right => l.right,
+        .Down => l.down,
+        .Left => l.left
+    }
+}
+
+pub fn Links.count(l: Links) -> u64 {
+    let n: u64 = 0
+    for h in HEADINGS {
+        if l.has(h) { n += 1 }
+    }
+    n
+}
+
+/// Reads "UD" as "open above and below".
+fn open(sides: str) -> Links {
+    Links { up: sides.contains("U"), right: sides.contains("R"), down: sides.contains("D"), left: sides.contains("L") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Food {
+    None
+    Dot
+    Bonus
+}
+
+pub fn Food.value(f: Food) -> i32 {
+    match f {
+        .None => 0,
+        .Dot => 1,
+        .Bonus => 2
+    }
+}
+
+/// Every cell has five places for food: one toward each side, in `HEADINGS` order, and its centre.
+pub const SPOTS: u64 = 5
+const CENTRE: u64 = 4
+
+/// Where the cells of a board are on screen.
+@derive(Copy)
+pub struct Grid {
+    pub columns: i32
+    pub rows: i32
+    /// Distance from the logical screen's top and left edges.
+    pub margin: f64
+    pub cell: f64
+    pub gap: f64
+}
+
+/// A board for a Pac-Man of this size.
+pub fn Grid.new(columns: i32, rows: i32, size: f64) -> Grid {
+    Grid { columns, rows, margin: size, cell: size * 1.1, gap: size * 0.5 }
+}
+
+pub fn Grid.holds(g: Grid, c: Cell) -> bool { c.i >= 0 && c.i < g.columns && c.j >= 0 && c.j < g.rows }
+
+/// The row the portals and the ghosts' home are on.
+pub fn Grid.middle(g: Grid) -> i32 { g.rows / 2 }
+
+priv fn Grid.index(g: Grid, c: Cell) -> u64 { (c.i * g.rows + c.j).to_u64() }
+
+pub fn Grid.corner(g: Grid, c: Cell) -> Point {
+    let pitch: f64 = g.cell + g.gap
+    Point { x: (g.margin + c.i.to_f64() * pitch).to_i32(), y: (g.margin + c.j.to_f64() * pitch).to_i32() }
+}
+
+pub fn Grid.rect(g: Grid, c: Cell) -> Rect {
+    let at: Point = g.corner(c)
+    Rect { x: at.x.to_f32(), y: at.y.to_f32(), w: g.cell.to_f32(), h: g.cell.to_f32() }
+}
+
+/// The x where the panel beside the board starts.
+pub fn Grid.right(g: Grid) -> f64 {
+    g.corner(Cell { i: g.columns - 1, j: g.rows - 1 }).x.to_f64() + g.cell + g.gap * 2.0
+}
+
+pub fn Grid.is_portal(g: Grid, c: Cell) -> bool { c.j == g.middle() && (c.i == 0 || c.i == g.columns - 1) }
+
+/// The four walled-off pockets above and below the portals.
+pub fn Grid.is_siding(g: Grid, c: Cell) -> bool {
+    let beside_middle: bool = c.j == g.middle() - 1 || c.j == g.middle() + 1
+    let at_edge: bool = c.i == 0 || c.i == 1 || c.i == g.columns - 1 || c.i == g.columns - 2
+    beside_middle && at_edge
+}
+
+fn Grid.has_bonus(g: Grid, c: Cell) -> bool {
+    (c.i == 0 || c.i == g.columns - 1) && (c.j == 2 || c.j == g.rows - 2)
+}
+
+pub fn Grid.food_rect(g: Grid, c: Cell, spot: u64) -> Rect {
+    let share: f64 = if spot == CENTRE && g.has_bonus(c) { 3.0 } else { 6.0 }
+    let side: f32 = (g.cell / share).to_f32()
+    let (across, down): (f64, f64) = match spot {
+        0 => (1.0 / 2.0, 1.0 / 6.0),
+        1 => (5.0 / 6.0, 1.0 / 2.0),
+        2 => (1.0 / 2.0, 5.0 / 6.0),
+        3 => (1.0 / 6.0, 1.0 / 2.0),
+        _ => (1.0 / 2.0, 1.0 / 2.0)
+    }
+    let at: Point = g.corner(c)
+    let pitch: f64 = g.cell + g.gap
+    let half: f64 = (side / 2.0).to_f64()
+    Rect {
+        x: (at.x.to_f64() - g.gap / 2.0 + pitch * across - half).to_f32(),
+        y: (at.y.to_f64() - g.gap / 2.0 + pitch * down - half).to_f32(),
+        w: side,
+        h: side
+    }
+}
+
+/// Straight-line distance between two cells, in logical units.
+pub fn Grid.distance(g: Grid, a: Cell, b: Cell) -> f64 {
+    let p: Rect = g.rect(a)
+    let q: Rect = g.rect(b)
+    std.f64.sqrt(((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)).to_f64())
+}
+
+/// A board: passages, food, and which walls are flashing. A passage belongs to the edge between two
+/// cells, so both always agree about it.
+pub struct Maze {
+    pub grid: Grid
+    /// Passages crossed by moving sideways: `(columns + 1) * rows`, the outer edges included.
+    priv across: Vec<bool>
+    /// Passages crossed by moving up or down: `columns * (rows + 1)`.
+    priv along: Vec<bool>
+    priv food: Vec<Food>
+    pub food_left: i32
+    /// While Pac-Man is powered the walls flash; each frame one more cell joins or leaves.
+    pub flashing: bool
+    priv lit: Vec<bool>
+}
+
+/// A solid board, with food everywhere.
+priv fn Maze.solid(grid: Grid) -> Maze {
+    let cells: u64 = (grid.columns * grid.rows).to_u64()
+    let maze: Maze = Maze {
+        grid,
+        across: Vec.filled<bool>(((grid.columns + 1) * grid.rows).to_u64(), false),
+        along: Vec.filled<bool>((grid.columns * (grid.rows + 1)).to_u64(), false),
+        food: Vec.filled<Food>(cells * SPOTS, .Dot),
+        food_left: (cells * SPOTS).to_i32(),
+        flashing: false,
+        lit: Vec.filled<bool>(cells, false)
+    }
+    for i in 0..grid.columns {
+        for j in 0..grid.rows {
+            let c: Cell = Cell { i, j }
+            if grid.has_bonus(c) { maze.food[grid.index(c) * SPOTS + CENTRE] = .Bonus }
+        }
+    }
+    maze
+}
+
+/// The edge on one side of a cell: whether it is a sideways one, and its index.
+priv fn edge(g: Grid, c: Cell, h: Heading) -> (bool, u64) {
+    match h {
+        .Up => (false, (c.i * (g.rows + 1) + c.j).to_u64()),
+        .Right => (true, ((c.i + 1) * g.rows + c.j).to_u64()),
+        .Down => (false, (c.i * (g.rows + 1) + c.j + 1).to_u64()),
+        .Left => (true, (c.i * g.rows + c.j).to_u64())
+    }
+}
+
+pub fn Maze.is_open(m: Maze, c: Cell, h: Heading) -> bool {
+    let (sideways, at): (bool, u64) = edge(m.grid, c, h)
+    if sideways { m.across[at] } else { m.along[at] }
+}
+
+priv fn Maze.set(mut m: Maze, c: Cell, h: Heading, passage: bool) {
+    let (sideways, at): (bool, u64) = edge(m.grid, c, h)
+    if sideways { m.across[at] = passage } else { m.along[at] = passage }
+}
+
+priv fn Maze.set_all(mut m: Maze, c: Cell, l: Links) {
+    for h in HEADINGS { m.set(c, h, l.has(h)) }
+}
+
+pub fn Maze.links(m: Maze, c: Cell) -> Links {
+    Links { up: m.is_open(c, .Up), right: m.is_open(c, .Right), down: m.is_open(c, .Down), left: m.is_open(c, .Left) }
+}
+
+/// The cell a passage leads to. The sidings open onto the screen's edge, where there is none.
+pub fn Maze.neighbour(m: Maze, c: Cell, h: Heading) -> Option<Cell> {
+    let to: Cell = c.step(h)
+    if m.is_open(c, h) && m.grid.holds(to) { .Some(to) } else { .None }
+}
+
+/// True for a cell with no passage to another cell, and for anywhere off the board.
+pub fn Maze.is_isolated(m: Maze, c: Cell) -> bool {
+    if !m.grid.holds(c) { return true }
+    for h in HEADINGS {
+        if m.neighbour(c, h) is .Some(_) { return false }
+    }
+    true
+}
+
+pub fn Maze.food_at(m: Maze, c: Cell, spot: u64) -> Food { m.food[m.grid.index(c) * SPOTS + spot] }
+
+pub fn Maze.eat(mut m: Maze, c: Cell, spot: u64) {
+    let at: u64 = m.grid.index(c) * SPOTS + spot
+    if m.food[at] != .None {
+        m.food[at] = .None
+        m.food_left -= 1
+    }
+}
+
+pub fn Maze.is_lit(m: Maze, c: Cell) -> bool { m.grid.is_portal(c) || m.lit[m.grid.index(c)] }
+
+/// Moves the flashing on by one cell. The portals always flash.
+pub fn Maze.spread_light(mut m: Maze) {
+    m.lit[0] = m.flashing
+    for i in 0..m.grid.columns {
+        for j in 0..m.grid.rows {
+            let c: Cell = Cell { i, j }
+            let at: u64 = m.grid.index(c)
+            if m.lit[at] != m.flashing && !m.grid.is_portal(c) {
+                m.lit[at] = m.flashing
+                return
+            }
+        }
+    }
+}
+
+/// Food belongs only where Pac-Man can walk: none in the sidings, none against a wall.
+priv fn Maze.clear_walls_of_food(mut m: Maze) {
+    for i in 0..m.grid.columns {
+        for j in 0..m.grid.rows {
+            let c: Cell = Cell { i, j }
+            let closed: bool = m.grid.is_siding(c) || m.is_isolated(c)
+            for spot in 0..SPOTS {
+                if closed || (spot != CENTRE && !m.is_open(c, HEADINGS[spot])) { m.eat(c, spot) }
+            }
+        }
+    }
+}
+
+/// Swaps in another board's walls, keeping this one's food and light.
+pub fn Maze.take_walls(mut m: Maze, move other: Maze) {
+    m.across = move other.across
+    m.along = move other.along
+}
+
+const CLASSIC: [str; 23] = [
+    "+--+--+--+--+--+--+--+--+--+--+",
+    "|              |              |",
+    "+  +--+  +--+  +  +--+  +--+  +",
+    "|  |  |  |  |  |  |  |  |  |  |",
+    "+  +--+  +--+  +  +--+  +--+  +",
+    "|                             |",
+    "+  +--+  +  +--+--+  +  +--+  +",
+    "|        |     |     |        |",
+    "+--+--+  +--+  +  +--+  +--+--+",
+    "      |  |           |  |      ",
+    "+--+--+  +  +--+--+  +  +--+--+",
+    "|                             |",
+    "+--+--+  +  +--+--+  +  +--+--+",
+    "      |  |           |  |      ",
+    "+--+--+  +  +--+--+  +  +--+--+",
+    "|              |              |",
+    "+  +--+  +--+  +  +--+  +--+  +",
+    "|     |                 |     |",
+    "+--+  +  +  +--+--+  +  +  +--+",
+    "|        |     |     |        |",
+    "+  +--+--+--+  +  +--+--+--+  +",
+    "|                             |",
+    "+--+--+--+--+--+--+--+--+--+--+"
+]
+
+/// The fixed 10 x 11 board of Classic mode.
+pub fn Maze.classic(size: f64) -> Maze {
+    let m: Maze = Maze.solid(Grid.new(10, 11, size))
+    for i in 0..m.grid.columns {
+        for j in 0..m.grid.rows {
+            let x: u64 = (i * 3).to_u64()
+            let y: u64 = (j * 2 + 1).to_u64()
+            m.set_all(Cell { i, j }, Links {
+                up: CLASSIC[y - 1].byte(x + 1) == ' ',
+                right: CLASSIC[y].byte(x + 3) == ' ',
+                down: CLASSIC[y + 1].byte(x + 1) == ' ',
+                left: CLASSIC[y].byte(x) == ' '
+            })
+        }
+    }
+    m.clear_walls_of_food()
+    m
+}
+
+/// Digs a random maze one cell at a time, so that the screen can show it happen.
+pub struct Carver {
+    pub maze: Maze
+    priv trail: Vec<Cell>
+    priv dug: i32
+    /// Where the digger was before its last move, and where it is.
+    pub from: Cell
+    pub at: Cell
+}
+
+/// The portals and their sidings use 12 cells. Digging also leaves two cells for `finish` to join.
+const LEFT_ALONE: i32 = 14
+
+pub fn Carver.new(grid: Grid, mut rng: Rng) -> Carver {
+    let maze: Maze = Maze.solid(grid)
+    maze.open_portals()
+    let i: i32 = rng.below(grid.columns - 6) + 3
+    let start: Cell = Cell { i, j: rng.below(grid.rows) }
+    Carver { maze: move maze, trail: [start], dug: 1, from: start, at: start }
+}
+
+pub fn Carver.is_done(c: Carver) -> bool {
+    c.dug == c.maze.grid.columns * c.maze.grid.rows - LEFT_ALONE || c.trail.is_empty()
+}
+
+/// Digs into a random untouched neighbour, or walks back when there is none.
+pub fn Carver.dig(mut c: Carver, mut rng: Rng) {
+    if c.trail.is_empty() { return }
+    c.from = c.trail[c.trail.len() - 1]
+    match c.maze.random_way(c.from, mut rng, true) {
+        .Some(way) => {
+            c.maze.set(c.from, way, true)
+            c.at = c.from.step(way)
+            c.trail.push(c.at)
+            c.dug += 1
+        },
+        .None => {
+            c.trail.truncate(c.trail.len() - 1)
+            if !c.trail.is_empty() { c.at = c.trail[c.trail.len() - 1] }
+        }
+    }
+}
+
+/// Digs what is left, builds the centre, and removes dead ends.
+pub fn Carver.finish(move c: Carver, mut rng: Rng) -> Maze {
+    while !c.is_done() { c.dig(mut rng) }
+    let m: Maze = move c.maze
+    m.open_portals()
+    m.build_centre()
+    m.open_dead_ends(mut rng)
+    m.join_unreachable()
+    m.clear_walls_of_food()
+    m
+}
+
+/// A random closed side that could be opened, optionally only toward cells not dug yet.
+priv fn Maze.random_way(m: Maze, c: Cell, mut rng: Rng, only_isolated: bool) -> Option<Heading> {
+    let ways: Vec<Heading> = []
+    for h in [Heading.Down, Heading.Up, Heading.Left, Heading.Right] {
+        let to: Cell = c.step(h)
+        if m.grid.holds(to) && !m.is_open(c, h) && (!only_isolated || m.is_isolated(to)) { ways.push(h) }
+    }
+    if ways.is_empty() { return .None }
+    .Some(ways[rng.below(ways.len().to_i32()).to_u64()])
+}
+
+priv fn Maze.open_portals(mut m: Maze) {
+    let last: i32 = m.grid.columns - 1
+    let mid: i32 = m.grid.middle()
+    for j in [mid - 1, mid + 1] {
+        m.set_all(Cell { i: 0, j }, open("LR"))
+        m.set_all(Cell { i: 1, j }, open("L"))
+        m.set_all(Cell { i: last - 1, j }, open("R"))
+        m.set_all(Cell { i: last, j }, open("LR"))
+    }
+    m.set_all(Cell { i: 0, j: mid }, open("R"))
+    m.set_all(Cell { i: 1, j: mid }, open("LR"))
+    m.set_all(Cell { i: last - 1, j: mid }, open("LR"))
+    m.set_all(Cell { i: last, j: mid }, open("L"))
+}
+
+/// The ghosts' home. Its columns are the original's: some count from the middle and some are fixed,
+/// so wider boards get a lopsided centre. Later cells override the sides they share with earlier ones.
+priv fn Maze.build_centre(mut m: Maze) {
+    let half: i32 = m.grid.columns / 2
+    let far: i32 = m.grid.columns - 3
+    let mid: i32 = m.grid.middle()
+    let above: i32 = mid - 1
+    let below: i32 = mid + 1
+    m.set_all(Cell { i: 2, j: above }, open("UD"))
+    m.set_all(Cell { i: half - 2, j: above }, open("RD"))
+    m.set_all(Cell { i: half - 1, j: above }, open("URL"))
+    m.set_all(Cell { i: mid, j: above }, open("URL"))
+    m.set_all(Cell { i: half + 1, j: above }, open("DL"))
+    m.set_all(Cell { i: far, j: above }, open("UD"))
+    m.set_all(Cell { i: 2, j: mid }, open("URDL"))
+    m.set_all(Cell { i: 3, j: mid }, open("URDL"))
+    m.set_all(Cell { i: 4, j: mid }, open("RL"))
+    m.set_all(Cell { i: 5, j: mid }, open("RL"))
+    m.set_all(Cell { i: half + 1, j: mid }, open("URDL"))
+    m.set_all(Cell { i: far, j: mid }, open("URDL"))
+    m.set_all(Cell { i: 2, j: below }, open("UD"))
+    m.set_all(Cell { i: 3, j: below }, open("URD"))
+    m.set_all(Cell { i: 4, j: below }, open("RL"))
+    m.set_all(Cell { i: 5, j: below }, open("RL"))
+    m.set_all(Cell { i: half + 1, j: below }, open("UDL"))
+    m.set_all(Cell { i: far, j: below }, open("UD"))
+}
+
+priv fn Maze.is_dead_end(m: Maze, c: Cell) -> bool {
+    !m.grid.is_siding(c) && (m.links(c).count() == 1 || m.is_isolated(c))
+}
+
+priv fn Maze.open_dead_ends(mut m: Maze, mut rng: Rng) {
+    let g: Grid = m.grid
+    let mid: i32 = g.middle()
+    for i in 0..g.columns {
+        for j in 0..g.rows {
+            let c: Cell = Cell { i, j }
+            if j == mid || !m.is_dead_end(c) { continue }
+            if i > 0 { m.set(c, .Left, true) }
+            if i < g.columns - 1 { m.set(c, .Right, true) }
+        }
+    }
+    // Those left are opened away from the middle row if possible, and toward it if not.
+    for i in 0..g.columns {
+        for j in 0..g.rows {
+            let c: Cell = Cell { i, j }
+            if j == mid || !m.is_dead_end(c) { continue }
+            let away: Heading = if j > mid { .Down } else { .Up }
+            let way: Heading = if g.holds(c.step(away)) && !m.is_open(c, away) { away } else { away.opposite() }
+            m.set(c, way, true)
+        }
+    }
+    for i in 3..g.columns - 4 {
+        for j in 3..g.rows - 4 {
+            let c: Cell = Cell { i, j }
+            if m.links(c).count() == 1 { m.set_all(c, open("URDL")) }
+            if m.is_isolated(c) {
+                if m.random_way(c, mut rng, false) is .Some(way) { m.set(c, way, true) }
+            }
+        }
+    }
+}
+
+/// Where Pac-Man starts.
+pub fn Grid.start(g: Grid) -> Cell { Cell { i: g.columns / 2 - 1, j: g.rows - 3 } }
+
+/// Now and then the steps above cut part of a random board off, which would make it impossible to
+/// clear. This opens one wall for each such part, and leaves every other board as it is.
+priv fn Maze.join_unreachable(mut m: Maze) {
+    let g: Grid = m.grid
+    let reach: Vec<i32> = m.distances(g.start())
+    let i: i32 = 0
+    while i < g.columns {
+        let j: i32 = 0
+        let joined: bool = false
+        while j < g.rows && !joined {
+            let c: Cell = Cell { i, j }
+            if reach[g.index(c)] < 0 && !g.is_siding(c) {
+                for h in HEADINGS {
+                    let to: Cell = c.step(h)
+                    if !joined && g.holds(to) && reach[g.index(to)] >= 0 {
+                        m.set(c, h, true)
+                        joined = true
+                    }
+                }
+            }
+            j += 1
+        }
+        if joined {
+            reach = m.distances(g.start())
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Steps from `start` to every cell, or -1 where there is no way.
+pub fn Maze.distances(m: Maze, start: Cell) -> Vec<i32> {
+    let g: Grid = m.grid
+    let far: Vec<i32> = Vec.filled<i32>((g.columns * g.rows).to_u64(), -1)
+    if !g.holds(start) { return far }
+    far[g.index(start)] = 0
+    let queue: Vec<Cell> = [start]
+    let next: u64 = 0
+    while next < queue.len() {
+        let c: Cell = queue[next]
+        next += 1
+        for h in HEADINGS {
+            if m.neighbour(c, h) is .Some(to) {
+                if far[g.index(to)] < 0 {
+                    far[g.index(to)] = far[g.index(c)] + 1
+                    queue.push(to)
+                }
+            }
+        }
+    }
+    far
+}
+
+/// The first cell on a shortest way from `from` to `to`. Among equals, the way is the one found by
+/// walking back from `to` and preferring up, down, left, right.
+pub fn Maze.first_step(m: Maze, from: Cell, to: Cell) -> Option<Cell> {
+    let g: Grid = m.grid
+    if from == to || !g.holds(from) || !g.holds(to) { return .None }
+    let far: Vec<i32> = m.distances(from)
+    let c: Cell = to
+    let d: i32 = far[g.index(to)]
+    if d < 1 { return .None }
+    while d > 1 {
+        d -= 1
+        for h in [Heading.Up, Heading.Down, Heading.Left, Heading.Right] {
+            if m.neighbour(c, h) is .Some(back) {
+                if far[g.index(back)] == d {
+                    c = back
+                    break
+                }
+            }
+        }
+    }
+    .Some(c)
+}

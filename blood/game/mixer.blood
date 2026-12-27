@@ -1,0 +1,166 @@
+namespace pacman
+
+/// What the host's audio has to do. Channels and sounds are indices into `CHANNELS` and `SOUNDS`.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Play { channel: u64, sound: u64, looping: bool, fade_ms: i64, gain: f32 }
+    FadeOut { channel: u64, ms: i64 }
+    Halt { channel: u64 }
+    Gain { channel: u64, gain: f32 }
+    /// Stop all sound where it is, and go on after this long.
+    Hold { ms: i64 }
+}
+
+@derive(Copy, Eq)
+enum Fade {
+    None
+    In
+    Out
+}
+
+@derive(Copy)
+struct Voice {
+    playing: bool = false
+    sound: u64 = 0
+    looping: bool = false
+    ends_at: i64 = 0
+    fade: Fade = .None
+    fade_from: i64 = 0
+    fade_ms: i64 = 0
+}
+
+/// Keeps track of which channels are playing, by SDL_mixer's rules, and tells the host what to do.
+/// The rules of the game ask this and never the host, so a late or silent speaker changes nothing.
+pub struct Mixer {
+    priv now: i64
+    priv voices: [Voice; 25]
+    priv commands: Vec<Command>
+    pub settings: Settings
+}
+
+pub fn Mixer.new(settings: Settings) -> Mixer {
+    Mixer { now: 0, voices: [Voice {}; 25], commands: [], settings }
+}
+
+pub fn Mixer.is_playing(m: Mixer, channel: u64) -> bool { m.voices[channel].playing }
+
+/// Starts a channel's own sound, cutting off what it was playing.
+pub fn Mixer.play(mut m: Mixer, channel: u64) { m.start(channel, CHANNELS[channel].sound, false, 0) }
+
+/// Starts a channel's own sound and repeats it.
+pub fn Mixer.play_forever(mut m: Mixer, channel: u64, fade_ms: i64) {
+    m.start(channel, CHANNELS[channel].sound, true, fade_ms)
+}
+
+/// Repeats a track of the player's choice.
+pub fn Mixer.play_track(mut m: Mixer, channel: u64, track: u64, fade_ms: i64) { m.start(channel, track, true, fade_ms) }
+
+priv fn Mixer.start(mut m: Mixer, channel: u64, sound: u64, looping: bool, fade_ms: i64) {
+    m.voices[channel] = Voice {
+        playing: true,
+        sound,
+        looping,
+        ends_at: m.now + SOUNDS[sound].length_ms,
+        fade: if fade_ms > 0 { .In } else { .None },
+        fade_from: m.now,
+        fade_ms
+    }
+    m.commands.push(.Play { channel, sound, looping, fade_ms, gain: m.settings.gain(channel) })
+}
+
+pub fn Mixer.fade_out(mut m: Mixer, channel: u64, ms: i64) {
+    let v: Voice = m.voices[channel]
+    if !v.playing || v.fade == .Out { return }
+    // Nothing of it was heard yet.
+    if v.fade == .In && v.fade_from == m.now {
+        m.halt(channel)
+        return
+    }
+    m.voices[channel] = Voice { fade: .Out, fade_from: m.now, fade_ms: ms, ..v }
+    m.commands.push(.FadeOut { channel, ms })
+}
+
+pub fn Mixer.halt(mut m: Mixer, channel: u64) {
+    if !m.voices[channel].playing { return }
+    m.voices[channel] = Voice {}
+    m.commands.push(.Halt { channel })
+}
+
+pub fn Mixer.hold(mut m: Mixer, ms: i64) { m.commands.push(.Hold { ms }) }
+
+/// The track a channel is playing, if any.
+pub fn Mixer.track(m: Mixer, channel: u64) -> Option<u64> {
+    let v: Voice = m.voices[channel]
+    if v.playing { .Some(v.sound) } else { .None }
+}
+
+pub fn Mixer.change_settings(mut m: Mixer, settings: Settings) {
+    m.settings = settings
+    for channel in 0..CHANNELS.len() {
+        if m.voices[channel].playing { m.commands.push(.Gain { channel, gain: settings.gain(channel) }) }
+    }
+}
+
+/// Lets time pass. Returns true when Pac-Man's death sound has just ended, which the rules wait for.
+pub fn Mixer.advance(mut m: Mixer, now: i64) -> bool {
+    m.now = now
+    let death_ended: bool = false
+    for channel in 0..CHANNELS.len() {
+        let v: Voice = m.voices[channel]
+        if !v.playing { continue }
+        let faded: bool = v.fade != .None && now - v.fade_from >= v.fade_ms
+        if (faded && v.fade == .Out) || (!v.looping && now >= v.ends_at) {
+            m.voices[channel] = Voice {}
+            if channel == DEATH { death_ended = true }
+        } else if faded {
+            m.voices[channel].fade = .None
+        }
+    }
+    death_ended
+}
+
+pub fn Mixer.take_commands(mut m: Mixer) -> Vec<Command> { std.mem.take(mut m.commands) }
+
+test "a sound plays for its length and a loop until it is stopped" {
+    let m: Mixer = Mixer.new(Settings {})
+    m.play(DEATH)
+    m.play_forever(SIREN, 0)
+    assert !m.advance(1541)
+    assert m.is_playing(DEATH)
+    assert m.advance(1542)
+    assert !m.is_playing(DEATH) && m.is_playing(SIREN)
+    assert !m.advance(1544)
+    m.fade_out(SIREN, 100)
+    m.advance(1643)
+    assert m.is_playing(SIREN)
+    m.advance(1644)
+    assert !m.is_playing(SIREN)
+}
+
+test "a fade out is only asked for once, and halting silence does nothing" {
+    let m: Mixer = Mixer.new(Settings {})
+    m.halt(ALARM)
+    m.fade_out(ALARM, 10)
+    assert m.take_commands().is_empty()
+    m.play_forever(ALARM, 0)
+    m.fade_out(ALARM, 10)
+    m.fade_out(ALARM, 10)
+    assert m.take_commands().len() == 2
+}
+
+test "fading out a sound that has only just begun to fade in stops it" {
+    let m: Mixer = Mixer.new(Settings {})
+    m.play_track(0, 0, 1500)
+    m.fade_out(0, 1500)
+    assert !m.is_playing(0)
+    assert m.take_commands()[1] == .Halt { channel: 0 }
+}
+
+test "new settings reach the channels that are playing" {
+    let m: Mixer = Mixer.new(Settings {})
+    m.play(GAME_OVER)
+    m.take_commands()
+    m.change_settings(Settings { effects: 50 })
+    let sent: Vec<Command> = m.take_commands()
+    assert sent.len() == 1 && sent[0] == .Gain { channel: GAME_OVER, gain: 0.5 }
+}

@@ -1,0 +1,457 @@
+namespace pacman
+
+/// What a step did, and how many ms until the next one.
+@derive(Copy)
+pub enum Pace {
+    /// It made a new picture.
+    Frame(i64)
+    /// It left the last one up.
+    Hold(i64)
+}
+
+/// Where the player is.
+enum Screen {
+    /// The black window the original showed while it started.
+    Boot
+    MainMenu(Menu)
+    LevelMenu { mode: Mode, menu: Menu }
+    SettingsMenu(SettingsMenu)
+    LeaderBoard { closing: bool }
+    Credits { closing: bool }
+    /// A random maze being dug, which the player can skip.
+    Carving(Carver)
+    Playing(Level)
+    Tally(Tally)
+    NameEntry(NameEntry)
+    /// Paints over the last picture from left to right. It has got to `at`.
+    Wipe { from: i32, at: i32, to: i32 }
+    /// The player chose to quit.
+    Over
+}
+
+const BOOT_MS: i64 = 502
+/// The time a new cell is shown while a maze is being dug.
+const DIG_MS: i64 = 22
+
+/// The game being played, from its first level to the record it earns.
+@derive(Copy)
+struct Run {
+    mode: Mode = .Classic
+    level: i32 = 0
+    levels_cleared: i32 = 0
+    score: i64 = 0
+    /// When the current level was asked for.
+    began: i64 = 0
+}
+
+/// The whole program. Time only passes through `advance`, so the same inputs at the same times always
+/// give the same game.
+pub struct Game {
+    pub save: Save
+    /// True when `save` changed since the host last stored it.
+    pub unsaved: bool
+    pub mixer: Mixer
+    pub canvas: Canvas
+    /// What the 3D view is made from.
+    priv scene: Scene
+    priv assets: Assets
+    priv screen: Screen
+    priv run: Run
+    priv inbox: Inbox
+    priv rng: Rng
+    /// The spinning lives, which keep turning from game to game.
+    priv icons: [Frames; 3]
+    /// The way Pac-Man last turned, which the next game starts with.
+    priv target_angle: f64
+    priv now: i64
+    /// The host's time. The rules lag behind it by less than a step.
+    priv clock: i64
+    /// When the next step is due.
+    priv due: i64
+    /// How many frames were made.
+    priv frames: u64
+    priv drawn: Option<u64>
+}
+
+pub fn Game.new(move assets: Assets, move save: Save, seed: u64) -> Game {
+    let settings: Settings = save.settings
+    Game {
+        save: move save,
+        unsaved: false,
+        mixer: Mixer.new(settings),
+        canvas: Canvas.new(),
+        scene: Scene.new(),
+        assets: move assets,
+        screen: .Boot,
+        run: Run {},
+        inbox: Inbox.new(),
+        rng: Rng.new(seed),
+        icons: [Frames {}; 3],
+        target_angle: 0.0,
+        now: 0,
+        clock: 0,
+        due: BOOT_MS,
+        frames: 0,
+        drawn: .None
+    }
+}
+
+/// A game that starts straight in a level, for replays and tests.
+pub fn Game.at_level(move assets: Assets, move save: Save, seed: u64, mode: Mode, level: i32) -> Game {
+    let game: Game = Game.new(move assets, move save, seed)
+    game.due = 0
+    game.start_run(mode, level)
+    game
+}
+
+pub fn Game.is_over(g: Game) -> bool { g.screen is .Over }
+
+/// How many frames were made so far.
+pub fn Game.frame_count(g: Game) -> u64 { g.frames }
+
+/// When the last step was made, and when the next one is due.
+pub fn Game.time(g: Game) -> i64 { g.now }
+
+pub fn Game.next_step(g: Game) -> i64 { g.due }
+
+pub fn Game.level(g: Game) -> Option<view Level> {
+    match g.screen {
+        .Playing(level) => .Some(level),
+        _ => .None
+    }
+}
+
+/// Takes one thing the player did. The mute key works everywhere but where names are typed.
+pub fn Game.send(mut g: Game, event: Event) {
+    let typing: bool = g.screen is .NameEntry(_)
+    if !typing && event == .KeyDown(.Mute) {
+        let s: Settings = g.mixer.settings
+        g.change_settings(Settings { muted: !s.muted, ..s })
+        return
+    }
+    g.inbox.push(event)
+    // Menus make few frames. Answering at once keeps their click from lagging behind the key.
+    if g.is_in_menu() { g.due = std.num.min(g.due, std.num.max(g.now, g.clock)) }
+}
+
+priv fn Game.is_in_menu(g: Game) -> bool {
+    match g.screen {
+        .MainMenu(_) | .LevelMenu { .. } | .SettingsMenu(_) => true,
+        _ => false
+    }
+}
+
+pub fn Game.change_settings(mut g: Game, settings: Settings) {
+    g.mixer.change_settings(settings)
+    g.keep_settings()
+}
+
+priv fn Game.keep_settings(mut g: Game) {
+    g.save.settings = g.mixer.settings
+    g.unsaved = true
+}
+
+/// Lets time pass, making every frame that falls in it.
+pub fn Game.advance(mut g: Game, ms: i64) {
+    g.clock += ms
+    while g.due <= g.clock && !g.is_over() { g.step() }
+}
+
+/// Goes on to the next step.
+pub fn Game.step(mut g: Game) {
+    g.now = g.due
+    if g.mixer.advance(g.now) {
+        let pause: i64 = g.after_death()
+        if pause > 0 {
+            g.due = g.now + pause
+            return
+        }
+    }
+    loop {
+        match g.run_screen() {
+            .Some(.Frame(ms)) => {
+                g.frames += 1
+                g.due = g.now + ms
+                return
+            },
+            .Some(.Hold(ms)) => {
+                g.due = g.now + ms
+                return
+            },
+            // On to another screen, at the same moment.
+            .None => ()
+        }
+    }
+}
+
+/// Tells the level that the death sound ended. Returns how long the game stands still.
+priv fn Game.after_death(mut g: Game) -> i64 {
+    let pause: i64 = 0
+    match move std.mem.replace(mut g.screen, .Boot) {
+        .Playing(level) => {
+            pause = level.after_death(mut g.mixer)
+            g.screen = .Playing(move level)
+        },
+        .SettingsMenu(menu) => {
+            if menu.level_after_death(mut g.mixer) is .Some(ms) { pause = ms }
+            g.screen = .SettingsMenu(move menu)
+        },
+        other => g.screen = move other
+    }
+    pause
+}
+
+/// Runs one step of the screen the player is on. None means the player is now on another.
+priv fn Game.run_screen(mut g: Game) -> Option<Pace> {
+    match move std.mem.replace(mut g.screen, .Boot) {
+        .Boot => {
+            g.open_main_menu(0)
+            .None
+        },
+        .MainMenu(menu) => {
+            if menu.closing {
+                g.leave_main_menu(menu)
+                return .None
+            }
+            menu.read_input(mut g.inbox, mut g.mixer)
+            g.screen = .MainMenu(move menu)
+            .Some(.Frame(FRAME_MS + MENU_FRAME_MS))
+        },
+        .LevelMenu { mode, menu } => {
+            if menu.closing {
+                g.mixer.halt(STAGE_SELECT)
+                if menu.is_last_chosen() { g.open_main_menu(0) } else { g.start_run(mode, menu.chosen.to_i32()) }
+                return .None
+            }
+            menu.read_input(mut g.inbox, mut g.mixer)
+            g.screen = .LevelMenu { mode, menu: move menu }
+            .Some(.Frame(FRAME_MS + MENU_FRAME_MS))
+        },
+        .SettingsMenu(menu) => {
+            if menu.closing {
+                g.screen = match move menu.paused_level {
+                    .Some(level) => .Playing(move level),
+                    .None => .MainMenu(Menu.main(MAIN_SETTINGS, !g.mixer.settings.flat, g.assets.fonts))
+                }
+                return .None
+            }
+            if menu.read_input(mut g.inbox, mut g.mixer) { g.keep_settings() }
+            g.screen = .SettingsMenu(move menu)
+            .Some(.Frame(FRAME_MS + MENU_FRAME_MS))
+        },
+        .LeaderBoard { closing } => {
+            g.screen = .LeaderBoard { closing: closing || g.a_key_was_pressed() }
+            if closing { g.leave_page() }
+            if closing { .None } else { .Some(.Frame(FRAME_MS)) }
+        },
+        .Credits { closing } => {
+            g.screen = .Credits { closing: closing || g.a_key_was_pressed() }
+            if closing { g.leave_page() }
+            if closing { .None } else { .Some(.Frame(FRAME_MS)) }
+        },
+        .Carving(carver) => {
+            if carver.is_done() || g.a_key_was_pressed() {
+                let maze: Maze = Carver.finish(move carver, mut g.rng)
+                g.play_level(move maze)
+                return .None
+            }
+            carver.dig(mut g.rng)
+            g.screen = .Carving(move carver)
+            .Some(.Frame(DIG_MS))
+        },
+        .Playing(level) => {
+            let outcome: Outcome = level.step(mut g.inbox, mut g.mixer, mut g.icons, mut g.rng, g.now)
+            g.target_angle = level.pac.target_angle
+            g.run.score = level.score
+            let high: i64 = level.high
+            if outcome == .OpenSettings {
+                g.screen = .SettingsMenu(SettingsMenu.new(.Some(move level)))
+                return .Some(.Frame(FRAME_MS))
+            }
+            g.screen = .Playing(move level)
+            match outcome {
+                .Frame | .OpenSettings => .Some(.Frame(FRAME_MS)),
+                .Hold(ms) => .Some(.Hold(ms)),
+                .Cleared => {
+                    g.run.levels_cleared += 1
+                    // The original only opened the level after the run was over and its points counted.
+                    g.record_progress(high, g.run.levels_cleared)
+                    if g.run.level == LAST_LEVEL { g.count_up() } else { g.start_level(g.run.level + 1) }
+                    .None
+                },
+                .GameOver => {
+                    g.record_progress(high, 0)
+                    g.count_up()
+                    .None
+                },
+                .Left => {
+                    g.record_progress(high, 0)
+                    g.wipe(0, 2000)
+                    .None
+                }
+            }
+        },
+        .Tally(tally) => {
+            let pace: Option<Pace> = tally.step(mut g.inbox, mut g.mixer, g.now)
+            g.screen = .Tally(tally)
+            if pace.is_none() {
+                g.record_progress(0, g.run.levels_cleared)
+                g.leave_picture()
+                g.screen = .NameEntry(NameEntry.new(g.now))
+            }
+            pace
+        },
+        .NameEntry(entry) => {
+            if entry.done {
+                g.save.add_record(entry.name, g.run.mode, g.run.levels_cleared, g.run.score)
+                g.unsaved = true
+                g.mixer.fade_out(NAME_ENTRY, 1000)
+                g.screen = .NameEntry(move entry)
+                g.wipe(0, 2000)
+                return .None
+            }
+            entry.step(mut g.inbox, mut g.mixer, g.now)
+            g.screen = .NameEntry(move entry)
+            .Some(.Frame(FRAME_MS))
+        },
+        .Wipe { from, at, to } => {
+            if at == to {
+                g.open_main_menu(0)
+                return .None
+            }
+            // Two frames of two units each, a millisecond apart. Only the second is ever shown.
+            g.frames += 1
+            g.screen = .Wipe { from, at: at + 4, to }
+            .Some(.Frame(2))
+        },
+        .Over => {
+            g.screen = .Over
+            .Some(.Hold(FRAME_MS))
+        }
+    }
+}
+
+priv fn Game.a_key_was_pressed(mut g: Game) -> bool {
+    let pressed: bool = false
+    while g.inbox.next() is .Some(event) {
+        if event is .KeyDown(_) { pressed = true }
+    }
+    pressed
+}
+
+priv fn Game.open_main_menu(mut g: Game, chosen: u64) {
+    g.mixer.play_track(MENU, g.mixer.settings.menu_track, 0)
+    g.screen = .MainMenu(Menu.main(chosen, !g.mixer.settings.flat, g.assets.fonts))
+}
+
+priv fn Game.leave_main_menu(mut g: Game, menu: Menu) {
+    if menu.chosen != MAIN_SETTINGS && menu.chosen != MAIN_VIEW { g.mixer.halt(MENU) }
+    match menu.chosen {
+        0 => g.open_level_menu(.Classic),
+        1 => g.open_level_menu(.Random),
+        2 => g.open_level_menu(.Crazy),
+        MAIN_VIEW => {
+            let s: Settings = g.mixer.settings
+            g.change_settings(Settings { flat: !s.flat, ..s })
+            g.screen = .MainMenu(Menu.main(MAIN_VIEW, s.flat, g.assets.fonts))
+        },
+        4 => {
+            g.mixer.play_forever(LEADERBOARD, 500)
+            g.screen = .LeaderBoard { closing: false }
+        },
+        5 => {
+            g.mixer.play_forever(LEADERBOARD, 500)
+            g.screen = .Credits { closing: false }
+        },
+        MAIN_SETTINGS => g.screen = .SettingsMenu(SettingsMenu.new(.None)),
+        _ => g.screen = .Over
+    }
+}
+
+priv fn Game.open_level_menu(mut g: Game, mode: Mode) {
+    g.mixer.play_forever(STAGE_SELECT, 0)
+    g.screen = .LevelMenu { mode, menu: Menu.levels(mode, g.save.progress(mode).unlocked, g.assets.fonts) }
+}
+
+priv fn Game.leave_page(mut g: Game) {
+    g.mixer.fade_out(LEADERBOARD, 1000)
+    g.wipe(-1000, 3000)
+}
+
+/// Draws the current screen once more, for the next one to draw over.
+priv fn Game.leave_picture(mut g: Game) {
+    g.draw()
+    g.drawn = .None
+}
+
+priv fn Game.wipe(mut g: Game, from: i32, to: i32) {
+    g.leave_picture()
+    g.screen = .Wipe { from, at: from, to }
+}
+
+priv fn Game.start_run(mut g: Game, mode: Mode, level: i32) {
+    g.run = Run { mode, levels_cleared: level }
+    g.start_level(level)
+}
+
+priv fn Game.start_level(mut g: Game, level: i32) {
+    g.run.level = level
+    g.run.began = g.now
+    g.mixer.play_track(stage_channel(level), g.mixer.settings.track_for(level), 0)
+    if g.run.mode == .Classic {
+        g.play_level(Maze.classic(pac_size(.Classic, level)))
+    } else {
+        g.screen = .Carving(Carver.new(random_board(level), mut g.rng))
+    }
+}
+
+priv fn Game.play_level(mut g: Game, move maze: Maze) {
+    let start: Start = Start {
+        mode: g.run.mode,
+        number: g.run.level,
+        score: g.run.score,
+        target_angle: g.target_angle,
+        began: g.run.began
+    }
+    let high: i64 = g.save.progress(g.run.mode).high
+    g.screen = .Playing(Level.new(start, move maze, high, g.assets.fonts, mut g.mixer, g.now))
+}
+
+priv fn Game.record_progress(mut g: Game, high: i64, unlocked: i32) {
+    g.save.raise(g.run.mode, high, unlocked)
+    g.unsaved = true
+}
+
+/// Ends the run and counts its points.
+priv fn Game.count_up(mut g: Game) {
+    g.leave_picture()
+    g.mixer.play_forever(NAME_ENTRY, 2000)
+    g.screen = .Tally(Tally.new(g.run.score, g.run.levels_cleared, mut g.mixer, g.now))
+}
+
+/// Brings `canvas` up to date. Cheap when nothing changed.
+pub fn Game.draw(mut g: Game) {
+    if g.drawn == .Some(g.frames) || g.frames == 0 { return }
+    g.drawn = .Some(g.frames)
+    let fonts: view Fonts = g.assets.fonts
+    let shown: u64 = g.frames - 1
+    let in_3d: bool = !g.mixer.settings.flat
+    match g.screen {
+        .Boot | .Over => g.canvas.clear(BLACK),
+        .MainMenu(menu) => draw_menu(mut g.canvas, fonts, menu),
+        .LevelMenu { menu, .. } => draw_menu(mut g.canvas, fonts, menu),
+        .SettingsMenu(menu) => draw_settings(mut g.canvas, fonts, menu, g.mixer.settings),
+        .LeaderBoard { .. } => draw_leader_board(mut g.canvas, fonts, g.save.records),
+        .Credits { .. } => draw_credits(mut g.canvas, fonts),
+        .Carving(carver) if in_3d => draw_carver_in_3d(mut g.canvas, mut g.scene, g.assets, carver, shown),
+        .Playing(level) if in_3d => draw_level_in_3d(mut g.canvas, mut g.scene, g.assets, level, g.icons, shown),
+        .Carving(carver) => draw_carver(mut g.canvas, g.assets, carver, shown),
+        .Playing(level) => draw_level(mut g.canvas, g.assets, level, g.icons, shown),
+        .Tally(tally) => draw_tally(mut g.canvas, fonts, tally),
+        .NameEntry(entry) => draw_name_entry(mut g.canvas, fonts, entry),
+        .Wipe { from, at, .. } => {
+            let width: f32 = (at - from).to_f32()
+            g.canvas.fill(Rect { x: from.to_f32(), y: 0.0, w: width, h: 1201.0 }, NIGHT)
+        }
+    }
+}

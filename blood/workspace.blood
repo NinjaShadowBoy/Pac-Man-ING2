@@ -1,0 +1,4 @@
+Workspace {
+    members: ["game", "wasm", "desktop", "tools"]
+    toolchain: "0.0.23"
+}

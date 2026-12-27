@@ -1,0 +1,32 @@
+namespace pacman
+
+/// SplitMix64: small, fast and reproducible. Not for secrets.
+@derive(Copy)
+pub struct Rng {
+    priv state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9E3779B97F4A7C15
+    let a: u64 = (r.state ^ (r.state >> 30)) * 0xBF58476D1CE4E5B9
+    let b: u64 = (a ^ (a >> 27)) * 0x94D049BB133111EB
+    b ^ (b >> 31)
+}
+
+/// A number from 0 up to, not including, `n`.
+pub fn Rng.below(mut r: Rng, n: i32) -> i32 requires n > 0 {
+    ((r.next() >> 33) % n.to_u64()).to_i32()
+}
+
+test "the generator is reproducible and stays in range" {
+    let a: Rng = Rng.new(7)
+    let b: Rng = Rng.new(7)
+    for _ in 0..1000 {
+        let x: i32 = a.below(6)
+        assert x == b.below(6)
+        assert x >= 0 && x < 6
+    }
+}

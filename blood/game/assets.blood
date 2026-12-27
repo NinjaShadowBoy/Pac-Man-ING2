@@ -1,0 +1,137 @@
+namespace pacman
+
+/// The pictures and letters, in the format `tools/pack.blood` writes. See the README.
+pub struct Assets {
+    pub sprites: Sprites
+    pub fonts: Fonts
+}
+
+pub struct BadAssets {
+    pub why: str
+}
+
+pub const ASSETS_MAGIC: u32 = 0x31414d50
+pub const FONTS_MAGIC: u32 = 0x31464d50
+
+/// Reads little-endian numbers and refuses to run past the end.
+struct Reader {
+    at: u64
+}
+
+fn Reader.take(mut r: Reader, bytes: [u8], n: u64) -> u64 fails { BadAssets } {
+    if n > bytes.len() - r.at { fail BadAssets { why: "the file ends too early" } }
+    r.at += n
+    r.at - n
+}
+
+fn Reader.word(mut r: Reader, bytes: [u8]) -> u32 fails { BadAssets } {
+    std.bytes.load_u32_le(bytes, r.take(bytes, 4)?)
+}
+
+/// A number that must be at most `limit`.
+fn Reader.count(mut r: Reader, bytes: [u8], limit: u64) -> u64 fails { BadAssets } {
+    let n: u64 = r.word(bytes)?.to_u64()
+    if n > limit { fail BadAssets { why: "a size is out of range" } }
+    n
+}
+
+/// Pictures in the order `tools/pack.blood` lists them.
+pub const PAC_SPRITE: u64 = 0
+pub const GHOST_SPRITE: u64 = 9
+/// The skin for frightened ghosts.
+pub const FRIGHT_SKIN: u64 = 5
+pub const EYE_SPRITE: u64 = 33
+pub const DOT_SPRITE: u64 = 34
+pub const BONUS_SPRITE: u64 = 35
+const SPRITE_COUNT: u64 = 36
+
+/// A picture stored as runs of one colour. The ghosts are 1600 pixels wide but nearly flat, so this
+/// takes a hundredth of the space of plain pixels and is as quick to sample.
+@derive(Copy)
+pub struct Sprite {
+    pub w: u64
+    pub h: u64
+    /// Offsets into `Sprites.words`: the palette, the first run of each row, the runs.
+    priv palette: u64
+    priv rows: u64
+    priv runs: u64
+}
+
+pub struct Sprites {
+    priv words: Vec<u32>
+    priv list: Vec<Sprite>
+}
+
+pub fn Sprites.get(s: Sprites, n: u64) -> Sprite { s.list[n] }
+
+/// Where a row's runs start in `Sprites.words`.
+@inline
+pub fn Sprites.row(s: Sprites, p: Sprite, y: u64) -> u64 { p.runs + s.words[p.rows + y].to_u64() }
+
+/// The column after a run's last one.
+@inline
+pub fn Sprites.run_end(s: Sprites, run: u64) -> u64 { (s.words[run] >> 16).to_u64() }
+
+/// A run's colour as 0xAABBGGRR.
+@inline
+pub fn Sprites.run_colour(s: Sprites, p: Sprite, run: u64) -> u32 {
+    s.words[p.palette + (s.words[run] & 0xffff).to_u64()]
+}
+
+/// The colour of one pixel.
+pub fn Sprites.pixel(s: Sprites, p: Sprite, x: u64, y: u64) -> u32 {
+    let low: u64 = s.row(p, y)
+    let high: u64 = s.row(p, y + 1) - 1
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        if s.run_end(mid) > x { high = mid } else { low = mid + 1 }
+    }
+    s.run_colour(p, low)
+}
+
+priv fn read_sprites(bytes: [u8], mut r: Reader) -> Sprites fails { BadAssets } {
+    if r.word(bytes)? != SPRITE_COUNT { fail BadAssets { why: "it has the wrong number of pictures" } }
+    let words: Vec<u32> = []
+    let list: Vec<Sprite> = []
+    for _ in 0..SPRITE_COUNT {
+        let w: u64 = r.count(bytes, 0xffff)?
+        let h: u64 = r.count(bytes, 0xffff)?
+        let colours: u64 = r.count(bytes, 0x10000)?
+        let runs: u64 = r.count(bytes, 0x1000000)?
+        let sprite: Sprite = Sprite {
+            w,
+            h,
+            palette: words.len(),
+            rows: words.len() + colours,
+            runs: words.len() + colours + h + 1
+        }
+        for _ in 0..colours + h + 1 + runs { words.push(r.word(bytes)?) }
+        let next: u64 = 0
+        for y in 0..h {
+            if words[sprite.rows + y] != next { fail BadAssets { why: "a picture's rows do not add up" } }
+            let x: u64 = 0
+            while x < w {
+                if next >= runs { fail BadAssets { why: "a picture's row is too short" } }
+                let run: u32 = words[sprite.runs + next]
+                if (run >> 16).to_u64() <= x || (run & 0xffff).to_u64() >= colours {
+                    fail BadAssets { why: "a picture has a bad run" }
+                }
+                x = (run >> 16).to_u64()
+                next += 1
+            }
+            if x != w { fail BadAssets { why: "a picture's row is too long" } }
+        }
+        if words[sprite.rows + h] != next || next != runs { fail BadAssets { why: "a picture's rows do not add up" } }
+        list.push(sprite)
+    }
+    Sprites { words: move words, list: move list }
+}
+
+pub fn Assets.read(bytes: [u8]) -> Assets fails { BadAssets } {
+    let r: Reader = Reader { at: 0 }
+    if r.word(bytes)? != ASSETS_MAGIC { fail BadAssets { why: "it is not a Pac-Man asset file" } }
+    let sprites: Sprites = read_sprites(bytes, mut r)?
+    let fonts: Fonts = read_fonts(bytes, mut r)?
+    if r.at != bytes.len() { fail BadAssets { why: "it has data left over" } }
+    Assets { sprites: move sprites, fonts: move fonts }
+}

@@ -1,0 +1,431 @@
+namespace pacman
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode {
+    Classic
+    Random
+    Crazy
+}
+
+/// Levels are counted from 0. The original had no last one and broke down in the forties; this is
+/// the last level at which all of its timings still make sense.
+pub const LAST_LEVEL: i32 = 29
+
+/// Time between two frames. The original drew as fast as it could; on the machine it was measured
+/// on that was between 0.9 and 2.6 ms, and several of its effects advance once per frame.
+pub const FRAME_MS: i64 = 2
+
+const FULL_LIVES: u64 = 3
+
+@derive(Copy, Eq)
+pub enum PauseOption {
+    Continue
+    MainMenu
+    Settings
+}
+
+pub const PAUSE_OPTIONS: [PauseOption; 3] = [.Continue, .MainMenu, .Settings]
+
+@derive(Copy, Eq)
+enum Stage {
+    Playing
+    /// The short freeze after eating a ghost.
+    Frozen
+    /// Over, waiting for the last sounds.
+    Settling
+}
+
+/// How a level went on.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// A frame is ready to be shown; the next one is due after `FRAME_MS`.
+    Frame
+    /// Nothing new to show for this many ms.
+    Hold(i64)
+    /// Paused, and the player wants the settings.
+    OpenSettings
+    Cleared
+    GameOver
+    Left
+}
+
+/// One level being played.
+pub struct Level {
+    pub number: i32
+    pub mode: Mode
+    pub maze: Maze
+    pub pac: Pac
+    pub ghosts: Vec<Ghost>
+    pub score: i64
+    pub high: i64
+    pub lives: u64
+    /// Set while the pause menu is open.
+    pub paused: Option<PauseOption>
+    /// The width of the green bar, which trails behind Pac-Man's health.
+    pub health_bar: f32
+    /// Where to draw "200".
+    pub popups: Vec<Point>
+    pub portals: Portals
+    pub hud: Hud
+    priv tempers: Tempers
+    priv stage: Stage
+    priv drawn_once: bool
+    priv needs_jingle: bool
+    priv wants_settings: bool
+    priv left: bool
+    priv won_at: Option<i64>
+    priv reshuffled_at: i64
+    /// Frames since a ghost was eaten, or 0.
+    priv popup_age: u64
+    priv popup_at: Point
+}
+
+/// The board for a Random or Crazy level. It grows every other level.
+pub fn random_board(level: i32) -> Grid { Grid.new(10 + level / 2, 11 + level / 2, pac_size(.Random, level)) }
+
+fn pac_size(mode: Mode, level: i32) -> f64 {
+    match mode {
+        .Classic => 60.0 * 3.2 / 4.0,
+        _ => 1400.0 / ((18 + level / 2).to_f64() * 1.6)
+    }
+}
+
+/// What a level starts from: the score and Pac-Man's last turn come from the level before.
+@derive(Copy)
+pub struct Start {
+    pub mode: Mode
+    pub number: i32
+    pub score: i64 = 0
+    pub target_angle: f64 = 0.0
+    /// When Pac-Man was made, which is before a random maze is dug.
+    pub began: i64
+}
+
+pub fn Level.new(from: Start, move maze: Maze, high: i64, fonts: Fonts, mut mixer: Mixer, now: i64) -> Level {
+    let mode: Mode = from.mode
+    let number: i32 = from.number
+    let bites: f64 = if mode == .Classic { 4.0 } else { 3.0 }
+    let pac: Pac = Pac.new(pac_size(mode, number), number, bites, from.target_angle, from.began)
+    pac.place(maze.grid, maze.grid.start())
+    let count: u64 = if mode == .Classic { 4 } else { 4 + number.to_u64() / 4 }
+    let ghost_size: f32 = ((0.95 + number.to_f64() * 0.01) * pac.size / 1.15).to_f32()
+    let ghosts: Vec<Ghost> = Vec.from_fn<Ghost>(count) { n => Ghost.new(n, ghost_size, number, pac.speed, maze, now) }
+    mixer.play_forever(SIREN, 0)
+    let hud: Hud = Hud.new(mode, number, maze.grid, pac, fonts)
+    Level {
+        number,
+        mode,
+        health_bar: hud.health.w,
+        maze: move maze,
+        pac: move pac,
+        ghosts: move ghosts,
+        score: from.score,
+        high,
+        lives: FULL_LIVES,
+        paused: .None,
+        popups: [],
+        portals: Portals {},
+        hud: move hud,
+        tempers: Tempers.at_level(number),
+        stage: .Playing,
+        drawn_once: false,
+        needs_jingle: true,
+        wants_settings: false,
+        left: false,
+        won_at: .None,
+        reshuffled_at: now,
+        popup_age: 0,
+        popup_at: Point { x: 0, y: 0 }
+    }
+}
+
+/// Runs the level up to the next frame.
+pub fn Level.step(mut l: Level, mut inbox: Inbox, mut mixer: Mixer, mut icons: [Frames; 3], mut rng: Rng, now: i64) -> Outcome {
+    match l.stage {
+        .Playing => {
+            if l.drawn_once { l.keep_music(mut mixer) }
+            if !l.goes_on(mixer, now) {
+                fade_everything(mut mixer)
+                l.stage = .Settling
+                return l.settle(mixer)
+            }
+            l.drawn_once = true
+            l.read_input(mut inbox)
+            if l.paused.is_none() {
+                l.feed(mut mixer, now)
+                l.bump(mut mixer, now)
+            }
+            l.reshuffle(mut rng, now)
+            l.pose(mut icons, now)
+            l.move_everyone(mixer, mut rng, now)
+            if l.age_popup() {
+                l.stage = .Frozen
+                return .Hold(300)
+            }
+        },
+        .Frozen => {
+            l.stage = .Playing
+            mixer.play_forever(ALARM, 0)
+        },
+        .Settling => return l.settle(mixer)
+    }
+    if mixer.is_playing(GHOST_EATEN) { l.show_popup() }
+    if l.maze.food_left == 0 && l.won_at.is_none() {
+        l.won_at = .Some(now)
+        mixer.play(STAGE_CLEAR)
+        mixer.fade_out(SIREN, 2000)
+        mixer.fade_out(stage_channel(l.number), 2000)
+    }
+    if l.wants_settings {
+        l.wants_settings = false
+        return .OpenSettings
+    }
+    .Frame
+}
+
+priv fn Level.goes_on(l: Level, mixer: Mixer, now: i64) -> bool {
+    let lost: bool = l.lives == 0 && !mixer.is_playing(DEATH)
+    let won: bool = l.won_at is .Some(at) && now - at >= 2000
+    !lost && !won && (!l.left || mixer.is_playing(DEATH))
+}
+
+priv fn Level.settle(l: Level, mixer: Mixer) -> Outcome {
+    if mixer.is_playing(STAGE_CLEAR) || mixer.is_playing(DEATH) { return .Hold(FRAME_MS) }
+    if l.maze.food_left == 0 { return .Cleared }
+    if l.left { .Left } else { .GameOver }
+}
+
+fn fade_everything(mut mixer: Mixer) {
+    for channel in 0..CHANNELS.len() {
+        if channel != DEATH { mixer.fade_out(channel, 1500) }
+    }
+}
+
+/// The jingle first, then the level's music for as long as it lasts.
+priv fn Level.keep_music(mut l: Level, mut mixer: Mixer) {
+    if l.lives == 0 || l.left || l.won_at.is_some() { return }
+    let stage: u64 = stage_channel(l.number)
+    if l.needs_jingle {
+        l.needs_jingle = false
+        mixer.fade_out(stage, 1500)
+        mixer.play(BEGIN)
+    } else if !mixer.is_playing(BEGIN) && !mixer.is_playing(stage) {
+        mixer.play_track(stage, mixer.settings.track_for(l.number), 1500)
+    }
+}
+
+priv fn Level.read_input(mut l: Level, mut inbox: Inbox) {
+    while inbox.next() is .Some(event) {
+        let .KeyDown(key) = event else { continue }
+        let arrow: Option<Heading> = match key {
+            .Up => .Some(.Up),
+            .Right => .Some(.Right),
+            .Down => .Some(.Down),
+            .Left => .Some(.Left),
+            _ => .None
+        }
+        if arrow.is_some() { l.pac.moving = arrow }
+        if l.paused is .Some(option) {
+            match key {
+                .Down => l.paused = .Some(match option {
+                    .Continue => .MainMenu,
+                    .MainMenu => .Settings,
+                    .Settings => .Continue
+                }),
+                .Up => l.paused = .Some(match option {
+                    .Continue => .Settings,
+                    .MainMenu => .Continue,
+                    .Settings => .MainMenu
+                }),
+                .Enter => match option {
+                    .Continue => l.paused = .None,
+                    .MainMenu => l.left = true,
+                    .Settings => l.wants_settings = true
+                },
+                .Space => l.paused = .None,
+                _ => ()
+            }
+        } else if key == .Space {
+            l.paused = .Some(.Continue)
+        }
+    }
+}
+
+/// Lets Pac-Man eat what it touches, and finds the cell it is in.
+priv fn Level.feed(mut l: Level, mut mixer: Mixer, now: i64) {
+    let g: Grid = l.maze.grid
+    let body: Rect = l.pac.pose.body
+    let home: Cell = l.pac.cell
+    let shared: f32 = body.overlap(g.rect(home)).area()
+    for i in home.i - 1..home.i + 2 {
+        for j in home.j - 1..home.j + 2 {
+            let c: Cell = Cell { i, j }
+            if !g.holds(c) { continue }
+            for spot in 0..SPOTS {
+                let food: Food = l.maze.food_at(c, spot)
+                if food != .None && body.touches(g.food_rect(c, spot)) {
+                    l.maze.eat(c, spot)
+                    l.digest(food, mut mixer, now)
+                }
+            }
+            l.wear_off(mut mixer, now)
+            let common: Rect = body.overlap(g.rect(c))
+            if !common.is_empty() && common.area() > shared {
+                l.pac.cell = c
+                return
+            }
+        }
+    }
+}
+
+priv fn Level.digest(mut l: Level, food: Food, mut mixer: Mixer, now: i64) {
+    let growth: f64 = l.pac.full_size - l.pac.min_size
+    l.score += food.value().to_i64() * 10
+    if l.pac.size < l.pac.full_size { l.pac.size += food.value().to_f64() * (l.pac.bite / 10.0) }
+    if food == .Dot { mixer.play(EAT) }
+    if food != .Bonus { return }
+    mixer.play(POWER)
+    l.pac.powered = true
+    l.pac.size = std.f64.min(l.pac.size + growth / 1.75, l.pac.full_size * 1.5)
+    l.pac.x -= growth / 2.0
+    l.pac.y -= growth / 2.0
+    l.maze.flashing = true
+    for g in mut l.ghosts { g.frighten(l.maze.grid, now) }
+}
+
+/// The power ends a second before the first ghost's fright does; Pac-Man then shrinks back.
+priv fn Level.wear_off(mut l: Level, mut mixer: Mixer, now: i64) {
+    if !l.pac.powered && l.pac.size > l.pac.full_size {
+        l.pac.size -= 0.01
+        l.pac.x += 0.005
+        l.pac.y += 0.005
+    }
+    if l.pac.powered && now - l.ghosts[0].frightened_since > l.tempers.fright - 1000 {
+        l.pac.powered = false
+        l.maze.flashing = false
+        mixer.halt(POWER)
+    }
+}
+
+/// Handles everything that happens when Pac-Man and a ghost touch.
+priv fn Level.bump(mut l: Level, mut mixer: Mixer, now: i64) {
+    let body: Rect = l.pac.pose.body
+    let anyone_eaten: bool = false
+    for n in 0..l.ghosts.len() {
+        let common: Rect = body.overlap(l.ghosts[n].pose.body)
+        if !mixer.is_playing(DEATH) && !common.is_empty() {
+            match l.ghosts[n].mood {
+                .Frightened => {
+                    mixer.play(GHOST_EATEN)
+                    l.ghosts[n].be_eaten()
+                    l.score += 200
+                    l.popup_age = 1
+                    // The original looked for eyes to keep the alarm going only from the next frame on.
+                    continue
+                },
+                .Scatter | .Chase => {
+                    let rest: f64 = (l.ghosts[n].size.to_f64() / l.ghosts[n].speed) * 500.0
+                    if common.area() > body.area() / 3.0 && (now - l.ghosts[n].hit_at).to_f64() > rest {
+                        l.ghosts[n].hit_at = now
+                        l.take_hit(mut mixer)
+                    }
+                },
+                .Eaten => ()
+            }
+        }
+        if l.ghosts[n].mood == .Eaten { anyone_eaten = true }
+    }
+    if !anyone_eaten { mixer.halt(ALARM) }
+}
+
+priv fn Level.take_hit(mut l: Level, mut mixer: Mixer) {
+    l.pac.size -= l.pac.bite / 2.0
+    l.pac.x += l.pac.bite / 2.0
+    l.pac.y += l.pac.bite / 2.0
+    l.score = std.num.max(l.score - 50, 0)
+    mixer.play(HURT)
+    if l.pac.size < l.pac.min_size {
+        l.lives -= 1
+        mixer.play(DEATH)
+    }
+}
+
+/// Called when the death sound ends: everyone goes back to their place and the jingle plays again.
+/// As in the original only the first four ghosts go home. Returns how long the game stands still.
+pub fn Level.after_death(mut l: Level, mut mixer: Mixer) -> i64 {
+    l.needs_jingle = true
+    let pause: i64 = 0
+    if l.lives > 0 {
+        l.pac.place(l.maze.grid, l.maze.grid.start())
+        l.pac.size = l.pac.full_size
+    } else {
+        mixer.play(GAME_OVER)
+        mixer.hold(1000)
+        pause = 1000
+    }
+    for n in 0u64..4 { l.ghosts[n].go_home(n, l.maze) }
+    pause
+}
+
+/// In Crazy mode the walls change every few seconds, and the food stays where it was.
+priv fn Level.reshuffle(mut l: Level, mut rng: Rng, now: i64) {
+    if l.mode != .Crazy { return }
+    let period: i64 = std.num.max(10000 - 500 * l.number.to_i64(), 500)
+    if now - l.reshuffled_at <= period { return }
+    let carver: Carver = Carver.new(l.maze.grid, mut rng)
+    let next: Maze = Carver.finish(move carver, mut rng)
+    l.maze.take_walls(move next)
+    l.reshuffled_at = now
+}
+
+/// Fixes what this frame shows. The moves after it only show in the next one.
+priv fn Level.pose(mut l: Level, mut icons: [Frames; 3], now: i64) {
+    let health: f64 = (l.pac.size - l.pac.min_size) * HEALTH_SCALE
+    let bar: f64 = l.health_bar.to_f64()
+    if bar > health {
+        l.health_bar = (bar - (bar - health) / 40.0).to_f32()
+        if l.pac.size - l.pac.min_size < 1.0 { l.health_bar = 0.0 }
+    } else if bar < health {
+        l.health_bar = (bar + (health - bar) / 80.0).to_f32()
+    }
+    l.high = std.num.max(l.high, l.score)
+    l.maze.spread_light()
+    l.pac.strike_pose(now)
+    for n in 0..l.lives { icons[n].advance(now, PAC_FRAME_MS, PAC_FRAMES) }
+    for g in mut l.ghosts { g.strike_pose() }
+    l.portals = Portals {}
+    l.popups.clear()
+}
+
+priv fn Level.move_everyone(mut l: Level, mixer: Mixer, mut rng: Rng, now: i64) {
+    if l.paused.is_some() || mixer.is_playing(DEATH) || mixer.is_playing(BEGIN) { return }
+    let since_win: i64 = if l.won_at is .Some(at) { now - at } else { 0 }
+    if since_win < 1000 { l.portals = l.pac.walk(l.maze, now) }
+    if l.won_at.is_some() { return }
+    for g in mut l.ghosts { g.think(l.maze, l.pac, l.tempers, mut rng, now) }
+    for g in mut l.ghosts {
+        let seen: Portals = g.walk(l.maze, now)
+        l.portals.left = l.portals.left || seen.left
+        l.portals.right = l.portals.right || seen.right
+    }
+}
+
+/// Shows "200" for a hundred frames. True on the frame at which the game freezes.
+priv fn Level.age_popup(mut l: Level) -> bool {
+    if l.popup_age == 0 { return false }
+    if l.popup_age == 100 {
+        l.popups.push(l.popup_at)
+        l.popup_age = 0
+        return false
+    }
+    l.show_popup()
+    l.popup_age += 1
+    l.popup_age == 11
+}
+
+priv fn Level.show_popup(mut l: Level) {
+    let body: Rect = l.pac.pose.body
+    let size: Size = l.hud.popup
+    l.popup_at = Point { x: (body.x + body.w / 2.0 - (size.w / 2).to_f32()).to_i32(), y: (body.y - size.h.to_f32()).to_i32() }
+    l.popups.push(l.popup_at)
+}

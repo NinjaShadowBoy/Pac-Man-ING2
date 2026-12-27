@@ -1,0 +1,181 @@
+namespace pacman
+
+/// A line of the leader board. Levels are counted from 0.
+@derive(Eq, Show, std.Json)
+pub struct Record {
+    pub name: str
+    pub mode: Mode
+    pub level: i32
+    pub score: i64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Progress {
+    pub high: i64 = 0
+    /// How many levels the menu offers. Never less than one.
+    pub unlocked: i32 = 1
+}
+
+/// Everything kept between visits.
+@derive(Eq, Show, std.Json)
+pub struct Save {
+    pub classic: Progress
+    pub random: Progress
+    pub crazy: Progress
+    pub records: Vec<Record>
+    pub settings: Settings
+}
+
+pub const MAX_RECORDS: u64 = 50
+/// The longest name, in characters.
+pub const MAX_NAME: u64 = 19
+
+pub fn Save.new() -> Save {
+    Save { classic: Progress {}, random: Progress {}, crazy: Progress {}, records: [], settings: Settings {} }
+}
+
+/// Reads what `encode` wrote. Anything missing, damaged or out of range is put right.
+pub fn Save.decode(text: str) -> Save fails { std.json.Bad } {
+    let raw: Save = std.json.decode<Save>(text)?
+    let save: Save = Save { settings: raw.settings.repaired(), ..Save.new() }
+    for mode in [Mode.Classic, Mode.Random, Mode.Crazy] {
+        save.raise(mode, raw.progress(mode).high, raw.progress(mode).unlocked)
+    }
+    for r in raw.records { save.add_record(r.name, r.mode, r.level, r.score) }
+    save
+}
+
+pub fn Save.encode(s: Save) -> str { std.json.encode(s) }
+
+pub fn Save.progress(s: Save, mode: Mode) -> Progress {
+    match mode {
+        .Classic => s.classic,
+        .Random => s.random,
+        .Crazy => s.crazy
+    }
+}
+
+/// Raises the high score and the number of open levels. Neither ever goes down.
+pub fn Save.raise(mut s: Save, mode: Mode, high: i64, unlocked: i32) {
+    let old: Progress = s.progress(mode)
+    let new: Progress = Progress {
+        high: std.num.max(old.high, high),
+        unlocked: std.num.clamp(unlocked, old.unlocked, LAST_LEVEL + 1)
+    }
+    match mode {
+        .Classic => s.classic = new,
+        .Random => s.random = new,
+        .Crazy => s.crazy = new
+    }
+}
+
+/// Adds a line to the leader board, best first, and drops the worst when it is full.
+pub fn Save.add_record(mut s: Save, name: str, mode: Mode, level: i32, score: i64) {
+    let clean: str = ""
+    let count: u64 = 0
+    for c in name.trim().chars() {
+        if count == MAX_NAME { break }
+        if is_writable(c) {
+            push_char(mut clean, c)
+            count += 1
+        }
+    }
+    let at: u64 = 0
+    while at < s.records.len() && s.records[at].score >= score { at += 1 }
+    if at >= MAX_RECORDS { return }
+    let record: Record = Record { name: move clean, mode, level: std.num.clamp(level, 0, LAST_LEVEL), score: std.num.max(score, 0) }
+    let _: Option<()> = (try s.records.insert(at, move record)).ok()
+    s.records.truncate(MAX_RECORDS)
+}
+
+/// Appends a Unicode character to a text.
+pub fn push_char(mut s: str, c: u32) {
+    let bytes: Vec<u8> = []
+    bytes.push_scalar(c)
+    s.push(bytes.to_str() ?? "")
+}
+
+/// Reads the original's `high.dat` and `records.dat`. Lines that make no sense are skipped. The
+/// original never stored a mode for Crazy games, so an unknown one means Crazy.
+pub fn Save.import(high: [u8], records: [u8]) -> Save {
+    let save: Save = Save.new()
+    let n: Vec<i64> = []
+    for word in std.text.from_utf8_lossy(high).replace("\n", " ").split(" ") {
+        if (try std.num.parse_i64(word.trim())).ok() is .Some(x) { n.push(x) }
+    }
+    if n.len() == 6 {
+        save.raise(.Classic, n[0], n[3].to_i32())
+        save.raise(.Random, n[1], n[4].to_i32())
+        save.raise(.Crazy, n[2], n[5].to_i32())
+    }
+    for line in std.text.from_utf8_lossy(records).split("\n") {
+        let parts: Vec<str> = line.trim().split(",")
+        // A name may contain commas itself.
+        if parts.len() < 4 { continue }
+        let last: u64 = parts.len() - 1
+        let .Some(score) = (try std.num.parse_i64(parts[last].trim())).ok() else { continue }
+        let .Some(level) = (try std.num.parse_i64(parts[last - 1].trim())).ok() else { continue }
+        let mode: Mode = if parts[last - 2] == "Classic" { .Classic } else if parts[last - 2] == "Random" { .Random } else { .Crazy }
+        let name: str = parts[0].clone()
+        for i in 1..last - 2 { name.push(",${parts[i]}") }
+        save.add_record(name, mode, level.to_i32(), score)
+    }
+    save
+}
+
+test "a save survives a round trip" {
+    let s: Save = Save.new()
+    s.raise(.Random, 4200, 6)
+    s.add_record("Zoé", .Crazy, 3, 900)
+    s.settings.level_track = .Some(8)
+    assert Save.decode(s.encode())? == s
+}
+
+test "saves from before 3D was the default still count, and open in 3D" {
+    let s: Save = Save.new()
+    s.raise(.Classic, 4200, 6)
+    s.add_record("Zoé", .Crazy, 3, 900)
+    for before in ["", ",\"in_3d\":false", ",\"in_3d\":true"] {
+        let old: str = s.encode().replace(",\"flat\":false", before)
+        assert !old.contains("flat")
+        assert Save.decode(old)? == s
+    }
+    s.settings.flat = true
+    assert Save.decode(s.encode())?.settings.flat
+}
+
+test "damaged saves are refused or repaired" {
+    assert (try Save.decode("{")).is_err()
+    let s: Save = Save.new()
+    s.classic.unlocked = 9000
+    s.random.unlocked = -4
+    s.settings.master = 1000
+    let fixed: Save = Save.decode(s.encode())?
+    assert fixed.classic.unlocked == LAST_LEVEL + 1
+    assert fixed.random.unlocked == 1
+    assert fixed.settings.master == 100
+}
+
+test "progress never goes back" {
+    let s: Save = Save.new()
+    s.raise(.Classic, 500, 4)
+    s.raise(.Classic, 100, 1)
+    assert s.classic == Progress { high: 500, unlocked: 4 }
+}
+
+test "the leader board keeps the fifty best, in order" {
+    let s: Save = Save.new()
+    for i in 0i64..60 { s.add_record("p$i", .Classic, 0, i * 10) }
+    assert s.records.len() == MAX_RECORDS
+    assert s.records[0].score == 590 && s.records[49].score == 100
+}
+
+test "the original's files are read, broken lines and all" {
+    let s: Save = Save.import(b"10520\n32260\n10540\n2\n6\n1", b" Alex,Classic,0,1080\nelsa,\x8c,2,9490\nGli\\,,Classic,3,9830\nx,,1,5\nbroken\n")
+    assert s.classic == Progress { high: 10520, unlocked: 2 }
+    assert s.crazy == Progress { high: 10540, unlocked: 1 }
+    assert s.records.len() == 4
+    assert s.records[0].name == "Gli\\," && s.records[0].mode == .Classic
+    assert s.records[1].name == "elsa" && s.records[1].mode == .Crazy
+    assert s.records[2].name == "Alex" && s.records[3].mode == .Crazy
+}

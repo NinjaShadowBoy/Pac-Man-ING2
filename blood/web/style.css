@@ -1,0 +1,39 @@
+html, body {
+    height: 100%;
+    margin: 0;
+    background: #000;
+}
+
+main {
+    position: relative;
+    display: grid;
+    place-items: center;
+    height: 100%;
+    overflow: hidden;
+}
+
+/* As large as fits, always 16:9. At 1280 x 720 one pixel of the game is one pixel of the page. */
+canvas {
+    width: min(100vw, 100vh * 16 / 9);
+    height: auto;
+    outline: none;
+}
+
+#gate {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    background: #00001e;
+    color: #fff000;
+    font: 24px monospace;
+    white-space: pre-line;
+    cursor: pointer;
+}
+
+#gate:disabled {
+    cursor: default;
+}
+
+#gate[hidden] {
+    display: none;
+}

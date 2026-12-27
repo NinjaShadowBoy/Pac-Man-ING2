@@ -1,0 +1,129 @@
+/// The calls the page makes. A game is held by a handle, 0 when there is none; every call with a
+/// handle that is not a live game does nothing.
+namespace wasm
+
+/// Starts a game. `save` is what `pac_save` gave last time, or empty. Returns 0 if the assets are bad.
+@export("pac_new")
+pub fn pac_new(assets: [u8], save: [u8], seed: u64) -> u64 {
+    let ready: pacman.Assets = try { pacman.Assets.read(assets)? } catch { pacman.BadAssets { .. } => return 0 }
+    std.hot.box_new<pacman.Game>(pacman.Game.new(move ready, read_save(save), seed))
+}
+
+/// Starts a player's first game from the original's `high.dat` and `records.dat`.
+@export("pac_new_from_original")
+pub fn pac_new_from_original(assets: [u8], high: [u8], records: [u8], seed: u64) -> u64 {
+    let ready: pacman.Assets = try { pacman.Assets.read(assets)? } catch { pacman.BadAssets { .. } => return 0 }
+    std.hot.box_new<pacman.Game>(pacman.Game.new(move ready, pacman.Save.import(high, records), seed))
+}
+
+/// A save that cannot be read counts as none.
+fn read_save(bytes: [u8]) -> pacman.Save {
+    try { pacman.Save.decode(std.text.from_utf8_slice(bytes)?)? } catch { std.Malformed { .. } | std.json.Bad { .. } => pacman.Save.new() }
+}
+
+@export("pac_drop")
+pub fn pac_drop(handle: u64) { let _: bool = std.hot.try_box_drop<pacman.Game>(handle) }
+
+/// Lets `ms` pass. Returns 1 once the player has quit.
+@export("pac_advance")
+pub fn pac_advance(handle: u64, ms: u32) -> u32 {
+    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return 1 }
+    defer { std.hot.box_put<pacman.Game>(handle, move game) }
+    game.advance(ms.to_i64())
+    if game.is_over() { 1 } else { 0 }
+}
+
+/// Fills `pixels` with the 1280 x 720 picture as RGBA. Returns 0 if it is not that size.
+@export("pac_draw")
+pub fn pac_draw(handle: u64, mut pixels: [u8]) -> u32 {
+    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return 0 }
+    defer { std.hot.box_put<pacman.Game>(handle, move game) }
+    if pixels.len() != pacman.FRAME_BYTES { return 0 }
+    game.draw()
+    pixels.copy_from(game.canvas.pixels)
+    1
+}
+
+/// Key codes are the places of `pacman.Key`'s names, from 0.
+@export("pac_key")
+pub fn pac_key(handle: u64, code: u32, down: u32) {
+    let keys: [pacman.Key; 9] = [.Up, .Right, .Down, .Left, .Enter, .Space, .Backspace, .Escape, .Mute]
+    let key: pacman.Key = if code < 9 { keys[code.to_u64()] } else { .Other }
+    send(handle, if down != 0 { .KeyDown(key) } else { .KeyUp(key) })
+}
+
+/// A typed character.
+@export("pac_text")
+pub fn pac_text(handle: u64, character: u32) { send(handle, .Text(character)) }
+
+/// The mouse, in pixels of the picture.
+@export("pac_pointer")
+pub fn pac_pointer(handle: u64, x: f64, y: f64, pressed: u32) {
+    send(handle, if pressed != 0 { .MouseDown { x, y } } else { .MouseMove { x, y } })
+}
+
+fn send(handle: u64, event: pacman.Event) {
+    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return }
+    defer { std.hot.box_put<pacman.Game>(handle, move game) }
+    game.send(event)
+}
+
+/// Copies as much of `text` as fits and returns its full length.
+fn give(text: str, mut out: [u8]) -> u32 {
+    let n: u64 = std.num.min(text.len(), out.len())
+    for i in 0..n { out[i] = text.byte(i) }
+    text.len().to_u32()
+}
+
+/// Writes the sounds' files in order, as a JSON list.
+@export("pac_sounds")
+pub fn pac_sounds(mut out: [u8]) -> u32 {
+    let files: Vec<str> = []
+    for sound in pacman.SOUNDS { files.push(sound.file.clone()) }
+    give(std.json.encode(files), mut out)
+}
+
+/// The save as JSON, or nothing if it did not change since the last call. If it does not fit in
+/// `out`, the call only returns how much room it needs.
+@export("pac_save")
+pub fn pac_save(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return 0 }
+    defer { std.hot.box_put<pacman.Game>(handle, move game) }
+    if !game.unsaved { return 0 }
+    let text: str = game.save.encode()
+    if text.len() <= out.len() { game.unsaved = false }
+    give(text, mut out)
+}
+
+/// Numbers that make up a command: what to do, a channel, a sound, 1 to repeat it, ms, and how loud.
+const COMMAND_NUMBERS: u64 = 6
+
+/// Writes what the speakers have to do since the last call, and returns how many commands there are.
+/// The kinds are: 0 play, 1 fade out, 2 stop, 3 change loudness, 4 hold everything for a while.
+/// Commands that do not fit are dropped.
+@export("pac_audio")
+pub fn pac_audio(handle: u64, mut out: [f64]) -> u32 {
+    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return 0 }
+    defer { std.hot.box_put<pacman.Game>(handle, move game) }
+    let count: u64 = 0
+    for command in game.mixer.take_commands() {
+        let at: u64 = count * COMMAND_NUMBERS
+        if at + COMMAND_NUMBERS > out.len() { break }
+        let numbers: [f64; 6] = encode_command(command)
+        for i in 0..COMMAND_NUMBERS { out[at + i] = numbers[i] }
+        count += 1
+    }
+    count.to_u32()
+}
+
+fn encode_command(command: pacman.Command) -> [f64; 6] {
+    match command {
+        .Play { channel, sound, looping, fade_ms, gain } => {
+            [0.0, channel.to_f64(), sound.to_f64(), if looping { 1.0 } else { 0.0 }, fade_ms.to_f64(), gain.to_f64()]
+        },
+        .FadeOut { channel, ms } => [1.0, channel.to_f64(), 0.0, 0.0, ms.to_f64(), 0.0],
+        .Halt { channel } => [2.0, channel.to_f64(), 0.0, 0.0, 0.0, 0.0],
+        .Gain { channel, gain } => [3.0, channel.to_f64(), 0.0, 0.0, 0.0, gain.to_f64()],
+        .Hold { ms } => [4.0, 0.0, 0.0, 0.0, ms.to_f64(), 0.0]
+    }
+}

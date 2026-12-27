@@ -1,0 +1,75 @@
+namespace desktop
+
+@repr(C) @derive(Copy)
+struct SampleSpec {
+    format: i32
+    rate: u32
+    channels: u8
+}
+
+/// How much sound waits at the server, in bytes. -1 leaves it to the server.
+@repr(C) @derive(Copy)
+struct BufferSizes {
+    maxlength: u32
+    tlength: u32
+    prebuf: u32
+    minreq: u32
+    fragsize: u32
+}
+
+@repr(transparent) @derive(Copy)
+struct Stream { priv raw: u64 }
+
+/// PulseAudio's simple interface. PipeWire answers it too.
+pub shareable extern service Pulse {
+    fn open(server: Option<std.ffi.CStr>, app: std.ffi.CStr, direction: i32, device: Option<std.ffi.CStr>, name: std.ffi.CStr, spec: SampleSpec, map: u64, sizes: BufferSizes, error: u64) -> Option<Stream> = "pa_simple_new";
+    fn write(stream: Stream, @ptr samples: [f32], bytes: u64, error: u64) -> i32 = "pa_simple_write";
+    fn close(stream: Stream) = "pa_simple_free";
+}
+
+const PLAYBACK: i32 = 1
+const FLOAT_32: i32 = 5
+const ANY: u32 = 0xffffffff
+
+/// How much sound is mixed at a time, and how much waits at the server. A key's sound is heard after
+/// about this long plus what the device adds, so less is better, until the sound starts to stutter.
+const BLOCK: u64 = 128
+const WAITING: u64 = 960
+const FRAME_SIZE: u64 = 8
+const RETRY_NS: u64 = 1_000_000_000
+
+/// The way to the speakers. Without a sound server it only lets the time pass, and tries again later.
+struct Line {
+    stream: Option<Stream>
+    retry_at: u64
+}
+
+fn Line.new() -> Line { Line { stream: .None, retry_at: 0 } }
+
+/// Hands a block over, and waits until there is room for the next.
+fn Line.write(mut l: Line, block: [f32]) needs { std.sys.Clock, Pulse } {
+    if l.stream.is_none() && std.sys.Clock.now() >= l.retry_at { l.open() }
+    if l.stream is .Some(stream) {
+        if Pulse.write(stream, block, block.len() * 4, 0) == 0 { return }
+        l.close()
+    }
+    std.sys.Clock.sleep(std.time.nanos(block.len() / 2 * 1_000_000_000 / RATE))
+}
+
+priv fn Line.open(mut l: Line) needs { std.sys.Clock, Pulse } {
+    let spec: SampleSpec = SampleSpec { format: FLOAT_32, rate: RATE.to_u32(), channels: 2 }
+    let sizes: BufferSizes = BufferSizes {
+        maxlength: ANY,
+        tlength: (WAITING * FRAME_SIZE).to_u32(),
+        prebuf: ANY,
+        minreq: (BLOCK * FRAME_SIZE).to_u32(),
+        fragsize: ANY
+    }
+    l.stream = Pulse.open(.None, c"Pac-Man", PLAYBACK, .None, c"Game", spec, 0, sizes, 0)
+    l.retry_at = std.sys.Clock.now() + RETRY_NS
+}
+
+fn Line.close(mut l: Line) needs { Pulse } {
+    if l.stream is .Some(stream) { Pulse.close(stream) }
+    l.stream = .None
+}

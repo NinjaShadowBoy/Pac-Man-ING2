@@ -1,0 +1,63 @@
+namespace pacman
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Up
+    Right
+    Down
+    Left
+    Enter
+    Space
+    Backspace
+    Escape
+    Mute
+    Other
+}
+
+/// Mouse positions are in pixels of the 1280 x 720 window.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    KeyDown(Key)
+    KeyUp(Key)
+    Text(u32)
+    MouseMove { x: f64, y: f64 }
+    MouseDown { x: f64, y: f64 }
+}
+
+/// Input waits here until a screen asks for it: what is pressed during a wipe reaches the screen
+/// after it, as it did in the original.
+pub struct Inbox {
+    priv events: Vec<Event>
+    priv read: u64
+}
+
+/// More than anyone can type in the longest pause. Beyond it new input is dropped.
+const INBOX_LIMIT: u64 = 4096
+
+pub fn Inbox.new() -> Inbox { Inbox { events: [], read: 0 } }
+
+pub fn Inbox.push(mut b: Inbox, e: Event) {
+    if b.events.len() < INBOX_LIMIT { b.events.push(e) }
+}
+
+pub fn Inbox.next(mut b: Inbox) -> Option<Event> {
+    if b.read == b.events.len() {
+        b.events.clear()
+        b.read = 0
+        return .None
+    }
+    b.read += 1
+    .Some(b.events[b.read - 1])
+}
+
+test "events come out in order, once" {
+    let b: Inbox = Inbox.new()
+    b.push(.KeyDown(.Up))
+    b.push(.Text(65))
+    assert b.next() == .Some(.KeyDown(.Up))
+    b.push(.KeyUp(.Up))
+    assert b.next() == .Some(.Text(65))
+    assert b.next() == .Some(.KeyUp(.Up))
+    assert b.next() == .None
+    assert b.next() == .None
+}

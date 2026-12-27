@@ -1,0 +1,19 @@
+/// The game as a Linux program: an X11 window, PulseAudio or PipeWire for the sound, and files for the save.
+Package {
+    name: "desktop"
+    version: "1.0.0"
+    entry: "desktop.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["X*", "pa_simple_*", "mp3dec_*"]
+        linux: Link {
+            c_sources: ["vendor/minimp3.c"]
+            c_flags: ["-O2"]
+            libs: ["X11", "Xrender", "pulse-simple"]
+        }
+    }
+    deps: [
+        Dep { name: "pacman" }
+        Dep { name: "image", source: .Blood }
+    ]
+}

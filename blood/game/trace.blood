@@ -1,0 +1,46 @@
+namespace pacman
+
+/// The exact state of a level on one line: Pac-Man, the counters, then each ghost. For comparing two
+/// runs, or a run with the original.
+pub fn Level.trace(l: Level) -> str {
+    let p: view Pac = l.pac
+    let powered: u64 = if p.powered { 1 } else { 0 }
+    let out: str = "${bits(p.x)} ${bits(p.y)} ${bits(p.size)} ${bits(p.angle)} ${p.frames.at} ${p.cell.i} ${p.cell.j}"
+    out.push(" ${l.lives} ${heading_number(p.facing())} ${l.maze.food_left} $powered ${l.popup_age} ${l.score}")
+    for g in l.ghosts {
+        let mood: u64 = match g.mood {
+            .Scatter => 0,
+            .Chase => 1,
+            .Frightened => 2,
+            .Eaten => 3
+        }
+        out.push(" | ${bits(g.x)} ${bits(g.y)} $mood ${g.cell.i} ${g.cell.j} ${g.next.i} ${g.next.j} ${g.frames.at}")
+    }
+    out
+}
+
+fn heading_number(h: Heading) -> u64 {
+    match h {
+        .Up => 0,
+        .Right => 1,
+        .Down => 2,
+        .Left => 3
+    }
+}
+
+/// A float's bits as 16 hexadecimal digits.
+fn bits(x: f64) -> str {
+    let digits: str = "0123456789abcdef"
+    let n: u64 = std.f64.to_bits(x)
+    let out: str = ""
+    for i in 0u64..16 {
+        let d: u64 = (n >> (60 - 4 * i)) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+test "floats are written bit by bit" {
+    assert bits(1.0) == "3ff0000000000000"
+    assert bits(-0.5) == "bfe0000000000000"
+}

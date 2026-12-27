@@ -1,0 +1,409 @@
+namespace pacman
+
+// The 3D view is made of blocks as large as one pixel of the flat picture. Lengths are in those
+// pixels: x goes along the board, y down the board, toward the viewer, and z up from it.
+
+/// Where the player looks from. It never turns, so whatever is level across the board is also level
+/// on the screen, and up, down, left and right stay what they are.
+@derive(Copy)
+struct Eye {
+    x: f32
+    y: f32
+    z: f32
+}
+
+/// How steeply the player looks down: 49 degrees.
+const TILT_SIN: f32 = 0.7547096
+const TILT_COS: f32 = 0.6560590
+/// How far the eye is from the screen, in the screen's pixels.
+const FOCUS: f32 = 950.0
+/// Where the point that is looked at shows.
+const MIDDLE_X: f32 = 640.0
+const MIDDLE_Y: f32 = 385.0
+
+/// Looks at a point of the floor, which then shows `zoom` times as large as in the flat picture.
+fn Eye.at(x: f32, y: f32, zoom: f32) -> Eye {
+    let far: f32 = FOCUS / zoom
+    Eye { x, y: y + far * TILT_COS, z: far * TILT_SIN }
+}
+
+/// A line across the board as it shows: the row of the screen it is on, and how large things are there.
+@derive(Copy)
+struct Edge {
+    row: f32
+    scale: f32
+}
+
+@inline
+fn Eye.edge(e: Eye, y: f32, z: f32) -> Edge {
+    let ahead: f32 = e.y - y
+    let below: f32 = e.z - z
+    let scale: f32 = FOCUS / std.f32.max(ahead * TILT_COS + below * TILT_SIN, 1.0)
+    Edge { row: MIDDLE_Y - (ahead * TILT_SIN - below * TILT_COS) * scale, scale }
+}
+
+@inline
+fn Eye.column(e: Eye, x: f32, scale: f32) -> f32 { MIDDLE_X + (x - e.x) * scale }
+
+/// A row of blocks across the board as it shows.
+struct Bar {
+    eye: Eye
+    back_top: Edge
+    front_top: Edge
+    front_bottom: Edge
+    back_bottom: Edge
+    /// The first row of the screen that it is on, and for each row from there how large things are at
+    /// the near edge of a block's side and at the far one.
+    first: i32
+    near: Vec<f32>
+    far: Vec<f32>
+}
+
+fn Bar.new(eye: Eye) -> Bar {
+    let none: Edge = Edge { row: 0.0, scale: 1.0 }
+    Bar { eye, back_top: none, front_top: none, front_bottom: none, back_bottom: none, first: 0, near: [], far: [] }
+}
+
+/// Goes to the row at `y`, with blocks `deep` from back to front, and from `bottom` to `top`.
+fn Bar.place(mut b: Bar, y: f32, deep: f32, bottom: f32, top: f32) {
+    b.back_top = b.eye.edge(y, top)
+    b.front_top = b.eye.edge(y + deep, top)
+    b.front_bottom = b.eye.edge(y + deep, bottom)
+    b.back_bottom = b.eye.edge(y, bottom)
+    b.first = first_pixel(b.back_top.row, SCREEN_H)
+    b.near.clear()
+    b.far.clear()
+    for row in b.first..first_pixel(b.front_bottom.row, SCREEN_H) {
+        let at: f32 = row.to_f32() + 0.5
+        b.near.push(scale_along(at, b.back_top, b.front_top, b.front_bottom))
+        b.far.push(scale_along(at, b.back_top, b.back_bottom, b.front_bottom))
+    }
+}
+
+fn Bar.is_off_screen(b: Bar) -> bool { b.near.is_empty() }
+
+/// How bright the sides of a block are, out of 256. The top is as bright as the flat picture.
+const FRONT_LIGHT: u32 = 160
+const SIDE_LIGHT: u32 = 110
+
+@inline
+fn Colour.lit(c: Colour, light: u32) -> Colour {
+    Colour { r: (c.r.to_u32() * light / 256).to_u8(), g: (c.g.to_u32() * light / 256).to_u8(), b: (c.b.to_u32() * light / 256).to_u8() }
+}
+
+/// The first whole pixel at or after an edge, within the screen.
+@inline
+fn first_pixel(at: f32, limit: i32) -> i32 { std.f32.clamp(std.f32.ceil(at - 0.5), 0.0, limit.to_f32()).to_i32() }
+
+const SCREEN_W: i32 = 1280
+const SCREEN_H: i32 = 720
+
+/// Colours part of a row of the screen.
+@inline
+fn Canvas.streak(mut c: Canvas, row: i32, from: f32, to: f32, colour: Colour) {
+    let first: i32 = first_pixel(from, SCREEN_W)
+    let last: i32 = first_pixel(to, SCREEN_W)
+    if first >= last { return }
+    let start: u64 = (row * SCREEN_W + first).to_u64() * 4
+    let count: u64 = (last - first).to_u64() * 4
+    let done: u64 = std.num.min(count, 32)
+    for n in 0..done / 4 { c.put(start + n * 4, colour) }
+    // Long ones double what is there.
+    while done < count {
+        let more: u64 = std.num.min(done, count - done)
+        c.pixels.copy_within(start + done, start, more)
+        done += more
+    }
+}
+
+/// Fills a patch of the floor.
+fn Canvas.patch(mut c: Canvas, e: Eye, left: f32, top: f32, right: f32, bottom: f32, colour: Colour) {
+    let upper: Edge = e.edge(top, 0.0)
+    let lower: Edge = e.edge(bottom, 0.0)
+    for row in first_pixel(upper.row, SCREEN_H)..first_pixel(lower.row, SCREEN_H) {
+        let scale: f32 = scale_along(row.to_f32() + 0.5, upper, lower, lower)
+        c.streak(row, e.column(left, scale), e.column(right, scale), colour)
+    }
+}
+
+/// How large things are where a row of the screen crosses the path from `a` over `b` to `d`.
+@inline
+fn scale_along(row: f32, a: Edge, b: Edge, d: Edge) -> f32 {
+    let (from, to): (Edge, Edge) = if row < b.row { (a, b) } else { (b, d) }
+    if to.row - from.row < 0.0001 { return to.scale }
+    from.scale + (row - from.row) / (to.row - from.row) * (to.scale - from.scale)
+}
+
+/// Draws the tops of the blocks from `left` to `right`.
+@inline
+fn Canvas.top(mut c: Canvas, b: Bar, left: f32, right: f32, colour: Colour) {
+    c.near_rows(b, b.first, first_pixel(b.front_top.row, SCREEN_H), left, right, colour)
+}
+
+/// Draws their fronts.
+@inline
+fn Canvas.front(mut c: Canvas, b: Bar, left: f32, right: f32, colour: Colour) {
+    c.near_rows(b, first_pixel(b.front_top.row, SCREEN_H), first_pixel(b.front_bottom.row, SCREEN_H), left, right, colour)
+}
+
+@inline
+priv fn Canvas.near_rows(mut c: Canvas, b: Bar, from: i32, to: i32, left: f32, right: f32, colour: Colour) {
+    for row in from..to {
+        let scale: f32 = b.near[(row - b.first).to_u64()]
+        c.streak(row, b.eye.column(left, scale), b.eye.column(right, scale), colour)
+    }
+}
+
+/// Draws the left or right side of a block, whichever shows.
+@inline
+fn Canvas.flank(mut c: Canvas, b: Bar, x: f32, colour: Colour) {
+    for n in 0..b.near.len() {
+        let near: f32 = b.eye.column(x, b.near[n])
+        let far: f32 = b.eye.column(x, b.far[n])
+        c.streak(b.first + n.to_i32(), std.f32.min(near, far), std.f32.max(near, far), colour)
+    }
+}
+
+/// How many blocks of a character are as long as one pixel of the flat picture, so that characters are
+/// finer than the board.
+const FINE: f32 = 1.4
+const BLOCK: f32 = 1.0 / FINE
+
+/// A character made of blocks. Its sizes count blocks.
+struct Model {
+    /// Where its left, far corner is on the board.
+    x: f32
+    y: f32
+    wide: i32
+    deep: i32
+    tall: i32
+    /// The colours as RGBA words, by z, then y, then x. A block that is 0 is not there. There is a
+    /// layer of those all around, so that every block has neighbours.
+    blocks: Vec<u32>
+    /// For each row of blocks, by z and then y, the first column that may have one and the end of them.
+    spans: Vec<Span>
+}
+
+fn Model.new(x: f32, y: f32, wide: i32, deep: i32, tall: i32) -> Model {
+    Model { x, y, wide, deep, tall, blocks: Vec.filled<u32>(((wide + 2) * (deep + 2) * (tall + 2)).to_u64(), 0), spans: Vec.filled<Span>((deep * tall).to_u64(), Span { from: wide, to: 0 }) }
+}
+
+/// Notes that a row may have blocks between two columns.
+@inline
+fn Model.widen(mut m: Model, from: i32, to: i32, y: i32, z: i32) {
+    let at: u64 = (z * m.deep + y).to_u64()
+    let now: Span = m.spans[at]
+    m.spans[at] = Span { from: std.num.min(now.from, from), to: std.num.max(now.to, to) }
+}
+
+@inline
+fn Model.index(m: Model, x: i32, y: i32, z: i32) -> u64 {
+    (((z + 1) * (m.deep + 2) + y + 1) * (m.wide + 2) + x + 1).to_u64()
+}
+
+/// Puts a block. `alpha`, out of 255, is how much it hides of what is behind it, whose light then adds
+/// to the block's own.
+fn Model.set(mut m: Model, x: i32, y: i32, z: i32, c: Colour, alpha: u32) {
+    if x < 0 || y < 0 || z < 0 || x >= m.wide || y >= m.deep || z >= m.tall { return }
+    m.widen(x, x + 1, y, z)
+    m.blocks[m.index(x, y, z)] = c.r.to_u32() | c.g.to_u32() << 8 | c.b.to_u32() << 16 | alpha << 24
+}
+
+/// Puts part of a row of blocks.
+fn Model.set_row(mut m: Model, from: i32, to: i32, y: i32, z: i32, row: [u32]) {
+    if from >= to { return }
+    m.widen(from, to, y, z)
+    let start: u64 = m.index(0, y, z)
+    for x in from.to_u64()..to.to_u64() { m.blocks[start + x] = row[x] }
+}
+
+/// The sides of a block that can show, and how bright each is.
+const TOP: u32 = 0
+const FRONT: u32 = 1
+const SIDE: u32 = 2
+const MODEL_LIGHT: [u32; 3] = [256, 228, 208]
+
+/// The name of one side of a block, written as a colour.
+@inline
+fn name_of(block: u64, face: u32) -> Colour {
+    let name: u32 = block.to_u32() * 4 + face
+    Colour { r: name.to_u8(), g: (name >> 8).to_u8(), b: (name >> 16).to_u8() }
+}
+
+@inline
+fn name_at(c: Canvas, at: u64) -> u32 {
+    c.pixels[at].to_u32() | c.pixels[at + 1].to_u32() << 8 | c.pixels[at + 2].to_u32() << 16
+}
+
+/// Writes the names of what shows of one row of a character, from its sides inward.
+fn Canvas.slice(mut c: Canvas, mut bar: Bar, mut shown: Vec<i32>, m: Model, y: i32) {
+    let back: f32 = m.y + y.to_f32() * BLOCK
+    // The first column whose left side is not right of the eye.
+    let middle: i32 = std.f32.clamp((bar.eye.x - m.x) * FINE, 0.0, m.wide.to_f32()).to_i32()
+    let row: u64 = (m.wide + 2).to_u64()
+    let layer: u64 = row * (m.deep + 2).to_u64()
+    for z in 0..m.tall {
+        let span: Span = m.spans[(z * m.deep + y).to_u64()]
+        if span.from >= span.to { continue }
+        let start: u64 = m.index(0, y, z)
+        let is_placed: bool = false
+        // Most blocks are inside, and those are quickest to pass over in order.
+        shown.clear()
+        let here: view [u32] = m.blocks[start - 1..start + row - 1]
+        let above: view [u32] = m.blocks[start - 1 + layer..start + row - 1 + layer]
+        let before: view [u32] = m.blocks[start - 1 + row..start + row - 1 + row]
+        for n in span.from.to_u64() + 1..span.to.to_u64() + 1 {
+            if here[n] != 0 && (above[n] == 0 || before[n] == 0 || here[n - 1] == 0 || here[n + 1] == 0) { shown.push(n.to_i32() - 1) }
+        }
+        let left_ones: u64 = 0
+        while left_ones < shown.len() && shown[left_ones] < middle { left_ones += 1 }
+        for n in 0..shown.len() {
+            let x: i32 = if n < left_ones { shown[n] } else { shown[shown.len() - 1 - (n - left_ones)] }
+            let at: u64 = start + x.to_u64()
+            let left: f32 = m.x + x.to_f32() * BLOCK
+            let shows_top: bool = m.blocks[at + layer] == 0
+            let shows_front: bool = m.blocks[at + row] == 0
+            let shows_right: bool = m.blocks[at + 1] == 0 && left + BLOCK < bar.eye.x
+            let shows_left: bool = m.blocks[at - 1] == 0 && left > bar.eye.x
+            if !shows_top && !shows_front && !shows_right && !shows_left { continue }
+            if !is_placed {
+                bar.place(back, BLOCK, z.to_f32() * BLOCK, (z + 1).to_f32() * BLOCK)
+                is_placed = true
+            }
+            if shows_right { c.flank(bar, left + BLOCK, name_of(at, SIDE)) }
+            if shows_left { c.flank(bar, left, name_of(at, SIDE)) }
+            if shows_top { c.top(bar, left, left + BLOCK, name_of(at, TOP)) }
+            if shows_front { c.front(bar, left, left + BLOCK, name_of(at, FRONT)) }
+        }
+    }
+}
+
+/// One pixel of a character as it shows.
+@derive(Copy)
+struct Speck {
+    at: u64
+    colour: Colour
+    /// How much of what is behind it shows, out of 255.
+    clear: u32
+}
+
+/// A character as it shows, sorted by the row of its blocks that each pixel is in. A character is as
+/// clear as its nearest side: what it has behind that does not show through, but the board does.
+struct Sight {
+    /// The row of the board where it starts, and how many of its own have been drawn.
+    y: f32
+    drawn: u64
+    specks: Vec<Speck>
+    /// Where each row's pixels end.
+    ends: Vec<u64>
+}
+
+/// Whether something `size` large around a place on the floor is out of view.
+fn Eye.misses(e: Eye, x: f32, y: f32, size: f32) -> bool {
+    let far: Edge = e.edge(y - size, 0.0)
+    let near: Edge = e.edge(y + size, size)
+    let wide: f32 = SCREEN_W.to_f32()
+    e.edge(y + size, 0.0).row < 0.0 || e.edge(y - size, size).row > SCREEN_H.to_f32()
+        || std.f32.max(e.column(x + size, far.scale), e.column(x + size, near.scale)) < 0.0
+        || std.f32.min(e.column(x - size, far.scale), e.column(x - size, near.scale)) > wide
+}
+
+/// Finds what shows of a character. `names` is room to work in.
+fn Model.sight(m: Model, e: Eye, mut names: Canvas) -> Sight {
+    let far: Edge = e.edge(m.y, 0.0)
+    let near: Edge = e.edge(m.y + m.deep.to_f32() * BLOCK, m.tall.to_f32() * BLOCK)
+    let right: f32 = m.x + m.wide.to_f32() * BLOCK
+    let top: i32 = first_pixel(e.edge(m.y, m.tall.to_f32() * BLOCK).row, SCREEN_H)
+    let bottom: i32 = first_pixel(e.edge(m.y + m.deep.to_f32() * BLOCK, 0.0).row, SCREEN_H)
+    let from: i32 = first_pixel(std.f32.min(e.column(m.x, far.scale), e.column(m.x, near.scale)), SCREEN_W)
+    let to: i32 = first_pixel(std.f32.max(e.column(right, far.scale), e.column(right, near.scale)), SCREEN_W)
+    let sight: Sight = Sight { y: m.y, drawn: 0, specks: [], ends: Vec.filled<u64>(m.deep.to_u64(), 0) }
+    if top >= bottom || from >= to { return sight }
+
+    for row in top..bottom { blank(mut names.pixels.slice_mut(pixel_at(from, row), pixel_at(to, row))) }
+    let bar: Bar = Bar.new(e)
+    let shown: Vec<i32> = []
+    for y in 0..m.deep { names.slice(mut bar, mut shown, m, y) }
+
+    // Count each row's pixels, and then put them in their places.
+    let count: u64 = 0
+    for row in top..bottom {
+        for x in from..to {
+            let at: u64 = pixel_at(x, row)
+            if names.pixels[at + 3] == 0 { continue }
+            sight.ends[m.row_of(name_at(names, at))] += 1
+            count += 1
+        }
+    }
+    let next: Vec<u64> = []
+    let sum: u64 = 0
+    for end in mut sight.ends {
+        next.push(sum)
+        sum += end
+        end = sum
+    }
+    sight.specks = Vec.filled(count, Speck { at: 0, colour: BLACK, clear: 0 })
+    for row in top..bottom {
+        for x in from..to {
+            let at: u64 = pixel_at(x, row)
+            if names.pixels[at + 3] == 0 { continue }
+            let name: u32 = name_at(names, at)
+            let word: u32 = m.blocks[(name / 4).to_u64()]
+            let y: u64 = m.row_of(name)
+            let colour: Colour = Colour { r: word.to_u8(), g: (word >> 8).to_u8(), b: (word >> 16).to_u8() }
+            sight.specks[next[y]] = Speck { at, colour: colour.lit(MODEL_LIGHT[(name % 4).to_u64()]), clear: 255 - (word >> 24) }
+            next[y] += 1
+        }
+    }
+    sight
+}
+
+@inline
+fn pixel_at(x: i32, row: i32) -> u64 { (row * SCREEN_W + x).to_u64() * 4 }
+
+/// Which row of the character a named side is in.
+@inline
+fn Model.row_of(m: Model, name: u32) -> u64 { (name / 4).to_u64() / (m.wide + 2).to_u64() % (m.deep + 2).to_u64() - 1 }
+
+/// Draws one row of a character over what is behind it.
+fn Canvas.lay(mut c: Canvas, sight: Sight, y: u64) {
+    let from: u64 = if y == 0 { 0 } else { sight.ends[y - 1] }
+    for s in sight.specks.slice(from, sight.ends[y]) {
+        c.pixels[s.at] = through(c.pixels[s.at], s.colour.r, s.clear)
+        c.pixels[s.at + 1] = through(c.pixels[s.at + 1], s.colour.g, s.clear)
+        c.pixels[s.at + 2] = through(c.pixels[s.at + 2], s.colour.b, s.clear)
+    }
+}
+
+@inline
+fn through(behind: u8, colour: u8, clear: u32) -> u8 {
+    std.num.min(colour.to_u32() + (behind.to_u32() * clear + 127) / 255, 255).to_u8()
+}
+
+test "straight ahead is up, and near is large" {
+    let e: Eye = Eye.at(100.0, 200.0, 3.0)
+    let here: Edge = e.edge(200.0, 0.0)
+    assert std.f32.abs(here.row - MIDDLE_Y) < 0.01 && std.f32.abs(here.scale - 3.0) < 0.001
+    assert e.column(100.0, here.scale) == MIDDLE_X
+    assert e.edge(150.0, 0.0).row < here.row && e.edge(150.0, 0.0).scale < 3.0
+    assert e.edge(200.0, 10.0).row < here.row
+}
+
+test "a clear block lets through what is behind it, once" {
+    let e: Eye = Eye.at(100.0, 100.0, 4.0)
+    let m: Model = Model.new(97.0, 96.0, 8, 8, 8)
+    for x in 0..8 {
+        for y in 0..8 {
+            for z in 0..8 { m.set(x.to_i32(), y.to_i32(), z.to_i32(), Colour { r: 100, g: 0, b: 0 }, 155) }
+        }
+    }
+    let names: Canvas = Canvas.with_rows(SCREEN_H)
+    let sight: Sight = m.sight(e, mut names)
+    let c: Canvas = Canvas.new()
+    c.clear(WHITE)
+    for y in 0..m.deep.to_u64() { c.lay(sight, y) }
+    // The middle of its top.
+    let top: Edge = e.edge(98.0, 8.0 * BLOCK)
+    let at: u64 = pixel_at(MIDDLE_X.to_i32(), top.row.to_i32())
+    assert c.colour_at(at) == Colour { r: 200, g: 100, b: 100 }
+}

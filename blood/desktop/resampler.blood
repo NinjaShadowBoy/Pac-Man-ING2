@@ -1,0 +1,114 @@
+namespace desktop
+
+/// How many samples around a point make up the sound there.
+const TAPS: u64 = 32
+const HALF: u64 = 16
+
+/// Turns stereo sound from one rate into another, by band-limited interpolation.
+struct Resampler {
+    /// It makes `phases` samples from every `stride`.
+    phases: u64
+    stride: u64
+    /// `TAPS` weights for each phase.
+    weights: Vec<f32>
+    /// The input that is still needed, and the place in it: a sample and a phase.
+    input: Vec<f32>
+    at: u64
+    phase: u64
+}
+
+fn Resampler.new(from_hz: u64, to_hz: u64) -> Resampler {
+    let g: u64 = common_divisor(from_hz, to_hz)
+    let phases: u64 = to_hz / g
+    let stride: u64 = from_hz / g
+    // Below the lower of the two rates' limits, or nothing at all to do when they are the same.
+    let cut: f64 = if phases == stride { 1.0 } else { 0.94 * std.num.min(1.0, to_hz.to_f64() / from_hz.to_f64()) }
+    let weights: Vec<f32> = Vec.with_capacity<f32>(phases * TAPS)
+    for phase in 0..phases {
+        let row: Vec<f64> = []
+        let sum: f64 = 0.0
+        for tap in 0..TAPS {
+            let x: f64 = tap.to_f64() - (HALF - 1).to_f64() - phase.to_f64() / phases.to_f64()
+            let w: f64 = sinc(x * cut) * window(x / HALF.to_f64())
+            row.push(w)
+            sum += w
+        }
+        for w in row { weights.push((w / sum).to_f32()) }
+    }
+    // Silence before the start, so that the first sample made is the first one put in.
+    Resampler { phases, stride, weights: move weights, input: Vec.filled((HALF - 1) * 2, 0.0), at: 0, phase: 0 }
+}
+
+fn common_divisor(a: u64, b: u64) -> u64 { if b == 0 { a } else { common_divisor(b, a % b) } }
+
+fn sinc(x: f64) -> f64 {
+    let turn: f64 = std.f64.PI * x
+    if x == 0.0 { 1.0 } else { std.f64.sin(turn) / turn }
+}
+
+/// A Blackman window over -1 to 1.
+fn window(x: f64) -> f64 {
+    let turn: f64 = std.f64.PI * x
+    0.42 + 0.5 * std.f64.cos(turn) + 0.08 * std.f64.cos(2.0 * turn)
+}
+
+/// Adds a stereo sample to the input.
+fn Resampler.push(mut r: Resampler, left: f32, right: f32) {
+    r.input.push(left)
+    r.input.push(right)
+}
+
+/// Adds the silence that lets the last samples out.
+fn Resampler.finish(mut r: Resampler) {
+    for _ in 0..HALF { r.push(0.0, 0.0) }
+}
+
+/// Appends everything that can be made from the input so far, as left and right in turn.
+fn Resampler.pull(mut r: Resampler, mut out: Vec<f32>) {
+    while (r.at + TAPS) * 2 <= r.input.len() {
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        for tap in 0..TAPS {
+            let w: f32 = r.weights[r.phase * TAPS + tap]
+            left += w * r.input[(r.at + tap) * 2]
+            right += w * r.input[(r.at + tap) * 2 + 1]
+        }
+        out.push(left)
+        out.push(right)
+        r.phase += r.stride
+        r.at += r.phase / r.phases
+        r.phase %= r.phases
+    }
+    let used: u64 = std.num.min(r.at, r.input.len() / 2)
+    r.input = r.input.slice(used * 2, r.input.len())
+    r.at -= used
+}
+
+test "the same rate changes nothing" {
+    let r: Resampler = Resampler.new(48000, 48000)
+    let out: Vec<f32> = []
+    for i in 0..100 { r.push(i.to_f32(), 0.0 - i.to_f32()) }
+    r.finish()
+    r.pull(mut out)
+    assert out.len() == 200
+    for i in 0..100 { assert std.f32.abs(out[i * 2] - i.to_f32()) < 0.001 && std.f32.abs(out[i * 2 + 1] + i.to_f32()) < 0.001 }
+}
+
+test "a tone keeps its pitch, loudness and place at another rate" {
+    for hz in [32000u64, 44100] {
+        let r: Resampler = Resampler.new(hz, 48000)
+        let out: Vec<f32> = []
+        for i in 0..hz / 10 {
+            let x: f32 = std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / hz.to_f64()).to_f32()
+            r.push(x, x)
+            if i % 100 == 0 { r.pull(mut out) }
+        }
+        r.finish()
+        r.pull(mut out)
+        assert out.len() == 9600
+        for i in 50..4700 {
+            let x: f32 = std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0).to_f32()
+            assert std.f32.abs(out[i * 2] - x) < 0.001
+        }
+    }
+}

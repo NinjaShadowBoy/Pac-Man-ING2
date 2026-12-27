@@ -1,0 +1,149 @@
+/// Runs the game in a window. `pac-man [folder]`: the folder holds `assets.bin`, `sounds` and `data`,
+/// and is the program's own unless given.
+namespace desktop
+
+/// The most time between two pictures while something moves.
+const PICTURE_NS: u64 = 1_000_000_000 / 60
+/// After a longer pause than this, such as the computer sleeping, the game goes on where it was.
+const LONGEST_PAUSE_NS: u64 = 100_000_000
+const MS: u64 = 1_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Xlib, Pulse, Minimp3 } {
+        try {
+            let args: Vec<str> = std.os.args()
+            let folder: str = if args.is_empty() { std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)? } else { args[0].clone() }
+            run(folder)?
+            0
+        } catch {
+            NoWindow { why } => complain("cannot open a window: $why"),
+            pacman.BadAssets { why } => complain("assets.bin is damaged: $why"),
+            std.sys.IoError { path, kind } => complain("$path: $kind"),
+            std.os.Errno { code } => complain("system error $code"),
+            NotFound {} => complain("cannot find the program's own folder")
+        }
+    }
+}
+
+fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    warn(what)
+    1
+}
+
+fn run(folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Xlib, Pulse, Minimp3 } fails { NoWindow, pacman.BadAssets, std.sys.IoError, std.os.Errno } {
+    let assets: pacman.Assets = pacman.Assets.read(std.sys.Fs.read("$folder/assets.bin")?)?
+    let store: Store = Store.find()
+    let save: pacman.Save = store.load(folder)
+    let seed: u64 = std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+    let game: pacman.Game = pacman.Game.new(move assets, move save, seed)
+    let window: Window = Window.open(read_icon("$folder/icon.png"))?
+    defer window.close()
+    let orders: std.sync.Channel<pacman.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move orders)
+    scope {
+        let sounds: std.tasks.Task<(), std.tasks.NoError> = fork { play_sounds(folder, orders) }
+        play(mut game, mut window, orders, store)
+        std.sync.Channel.close(orders)
+        std.tasks.Task.join_ok(move sounds)
+    }
+}
+
+fn read_icon(path: str) -> Option<image.Image> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(image.decode(std.sys.Fs.read(path)?, image.Caps {})?) } catch {
+        _ => {
+            warn("$path cannot be read; the window goes without an icon")
+            .None
+        }
+    }
+}
+
+/// Plays what comes through `orders` until it is closed.
+fn play_sounds(folder: str, orders: std.sync.Channel<pacman.Command>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Pulse, Minimp3 } {
+    let speakers: Speakers = Speakers.new("$folder/sounds")
+    let line: Line = Line.new()
+    defer line.close()
+    let block: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+    loop {
+        loop {
+            match orders.try_recv() {
+                .Ok(command) => speakers.obey(command),
+                .Err(.Empty) => break,
+                .Err(.Closed) => return
+            }
+        }
+        speakers.mix(mut block)
+        line.write(block)
+    }
+}
+
+/// The time the game has been given, which is whole ms of the time that went by.
+@derive(Copy)
+struct Pacer {
+    last: u64
+    owed: u64
+}
+
+/// How many ms the game is behind.
+fn Pacer.take(mut p: Pacer) -> i64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    p.owed += std.num.min(now - p.last, LONGEST_PAUSE_NS)
+    p.last = now
+    let ms: u64 = p.owed / MS
+    p.owed %= MS
+    ms.to_i64()
+}
+
+/// Runs the game until the player quits or closes the window.
+fn play(mut game: pacman.Game, mut window: Window, orders: std.sync.Channel<pacman.Command>, store: Store) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, Xlib } {
+    let pacer: Pacer = Pacer { last: std.sys.Clock.now(), owed: 0 }
+    let shown: u64 = 0
+    let next_picture: u64 = 0
+    let events: Vec<WindowEvent> = []
+    let closed: bool = false
+    while !closed && !game.is_over() {
+        window.poll(mut events)
+        for event in events {
+            match event {
+                .Close => { closed = true },
+                .Game(what) => {
+                    game.advance(pacer.take())
+                    game.send(what)
+                    // At once, so that a key's sound does not wait for the next picture.
+                    game.advance(0)
+                    give_orders(mut game, orders)
+                }
+            }
+        }
+        events.clear()
+        game.advance(pacer.take())
+        give_orders(mut game, orders)
+        if game.unsaved {
+            store.keep(game.save)
+            game.unsaved = false
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= next_picture {
+            if game.frame_count() != shown {
+                shown = game.frame_count()
+                game.draw()
+                window.show(game.canvas.pixels)
+            }
+            window.refresh()
+            next_picture = now + PICTURE_NS
+        }
+        let after: u64 = std.sys.Clock.now()
+        if after < next_picture { wait(window, next_picture - after) }
+    }
+}
+
+fn give_orders(mut game: pacman.Game, orders: std.sync.Channel<pacman.Command>) {
+    for command in game.mixer.take_commands() { let _ = orders.try_send(command) }
+}
+
+/// Waits for the player, but not longer than this.
+fn wait(window: Window, ns: u64) needs { std.os.Libc, Xlib } {
+    let readable: i16 = 1
+    let one: std.os.PollBatch = std.os.poll_batch(window.connection(), readable)
+    // An interrupted wait is only a short one.
+    try { let _ = std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), ((ns + MS - 1) / MS).to_i32())? } catch { _ => () }
+}

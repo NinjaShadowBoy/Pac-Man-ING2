@@ -1,0 +1,96 @@
+namespace desktop
+
+/// What the decoder found out about a frame: C's `mp3dec_frame_info_t`.
+@repr(C) @derive(Copy)
+struct FrameInfo {
+    frame_bytes: i32 = 0
+    frame_offset: i32 = 0
+    channels: i32 = 0
+    hz: i32 = 0
+    layer: i32 = 0
+    bitrate_kbps: i32 = 0
+}
+
+pub shareable extern service Minimp3 {
+    fn init(@ptr mut state: [i32]) = "mp3dec_init";
+    fn decode(@ptr mut state: [i32], @ptr data: [u8], size: i32, @ptr mut pcm: [f32], mut info: FrameInfo) -> i32 = "mp3dec_decode_frame";
+}
+
+/// The most numbers in a frame: 1152 for each of two channels.
+const FRAME_ROOM: u64 = 2304
+/// The decoder's state, in `i32`s. vendor/minimp3.c checks that it fits.
+const STATE_ROOM: u64 = 1700
+
+/// The samples a decoder makes before the first one of the sound.
+const DECODER_DELAY: u64 = 529
+
+/// Decodes an MP3 file, a frame at a time.
+struct Mp3 {
+    state: Vec<i32>
+    pcm: Vec<f32>
+}
+
+/// The start of a file, up to its first frame of sound.
+@derive(Copy, Eq, Show)
+struct Mp3Start {
+    /// Where the sound starts in the file.
+    at: u64
+    /// How many samples to leave out at the start, and how many there are after that. An encoder adds
+    /// some at both ends.
+    skip: u64 = 0
+    length: Option<u64> = .None
+}
+
+fn Mp3.new() -> Mp3 needs { Minimp3 } {
+    let m: Mp3 = Mp3 { state: Vec.filled(STATE_ROOM, 0), pcm: Vec.filled(FRAME_ROOM, 0.0) }
+    Minimp3.init(mut m.state)
+    m
+}
+
+/// Decodes the next frame of `bytes` into `pcm`. Returns how many bytes it used, how many samples each
+/// channel got, and the frame's shape. No bytes used means there is no frame left.
+fn Mp3.next(mut m: Mp3, bytes: [u8]) -> (u64, u64, FrameInfo) needs { Minimp3 } {
+    let info: FrameInfo = FrameInfo {}
+    let samples: i32 = Minimp3.decode(mut m.state, bytes, bytes.len().to_i32(), mut m.pcm, mut info)
+    (info.frame_bytes.to_u64(), samples.to_u64(), info)
+}
+
+/// Reads the tags in front of the sound. `head` is the start of the file's first frame, which begins
+/// at `at`.
+fn read_mp3_start(head: [u8], at: u64) -> Mp3Start {
+    if head.len() < 4 { return Mp3Start { at } }
+    let is_mono: bool = head[3] >> 6 == 3
+    let tag: u64 = if is_mono { 21 } else { 36 }
+    if head.len() < tag + 144 { return Mp3Start { at } }
+    let name: view [u8] = head[tag..tag + 4]
+    if name != std.bytes.of_str("Xing") && name != std.bytes.of_str("Info") { return Mp3Start { at } }
+    // The frame that holds this tag has no sound of its own.
+    let after: u64 = at + mp3_frame_bytes(head)
+    let flags: u8 = head[tag + 7]
+    if flags & 15 != 15 { return Mp3Start { at: after } }
+    let frames: u64 = std.bytes.load_u32_be(head, tag + 8).to_u64()
+    let gaps: u64 = std.bytes.load_u24_be(head, tag + 141).to_u64()
+    let delay: u64 = gaps >> 12
+    let padding: u64 = gaps & 0xfff
+    let whole: u64 = frames * 1152
+    let length: Option<u64> = if frames > 0 && whole > delay + padding { .Some(whole - delay - padding) } else { .None }
+    Mp3Start { at: after, skip: delay + DECODER_DELAY, length }
+}
+
+const KBPS: [u64; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+const HZ: [u64; 4] = [44100, 48000, 32000, 44100]
+
+/// The size of an MPEG 1 layer 3 frame, from its header.
+fn mp3_frame_bytes(header: [u8]) -> u64 {
+    let kbps: u64 = KBPS[(header[2] >> 4).to_u64()]
+    let hz: u64 = HZ[(header[2] >> 2 & 3).to_u64()]
+    144000 * kbps / hz + (header[2] >> 1 & 1).to_u64()
+}
+
+/// The size of the ID3 tag at the start of a file, which can hold a picture of any size.
+fn id3_bytes(head: [u8]) -> u64 {
+    if head.len() < 10 || head[0..3] != std.bytes.of_str("ID3") { return 0 }
+    let size: u64 = 0
+    for i in 6..10 { size = size << 7 | (head[i] & 127).to_u64() }
+    size + 10
+}

@@ -1,0 +1,249 @@
+namespace pacman
+
+/// How wide the health bar is for each unit of Pac-Man's size.
+const HEALTH_SCALE: f64 = 10.0
+
+/// Where the panel beside the board puts things. Fixed for a level.
+pub struct Hud {
+    pub title: Point
+    pub health: Rect
+    pub health_frame: Rect
+    pub high_label: Point
+    pub high: Point
+    pub score_label: Point
+    pub score: Point
+    pub lives_label: Point
+    pub lives_x: f64
+    pub lives_y: f64
+    /// The first line of the pause menu, and the distance between lines.
+    pub pause: Point
+    pub pause_line: i32
+    /// The size of "200".
+    pub popup: Size
+}
+
+pub const LIFE_SIZE: f64 = 50.0
+
+pub fn level_title(mode: Mode, level: i32) -> str {
+    // Crazy levels were always titled "Classic".
+    let name: str = if mode == .Random { "Random" } else { "Classic" }
+    "$name lvl ${level + 1}"
+}
+
+pub fn Hud.new(mode: Mode, level: i32, grid: Grid, pac: Pac, fonts: Fonts) -> Hud {
+    let right: f64 = grid.right()
+    let x: i32 = right.to_i32()
+    let title: Point = Point { x, y: grid.margin.to_i32() }
+    let title_height: i32 = fonts.measure(.Joystix50, level_title(mode, level)).h
+    let range: f64 = pac.full_size - pac.min_size
+    let health: Rect = Rect {
+        x: right.to_f32(),
+        y: (title.y.to_f64() + title_height.to_f64() * 1.2).to_f32(),
+        w: (range * HEALTH_SCALE).to_f32(),
+        h: range.to_f32()
+    }
+    let health_frame: Rect = Rect { x: health.x - 5.0, y: health.y - 5.0, w: health.w + 10.0, h: health.h + 10.0 }
+    let high_label: Point = Point { x, y: (health_frame.y + health_frame.h + 20.0).to_i32() }
+    let high_height: i32 = fonts.measure(.Joystix35, HIGH_LABEL).h
+    let score_label: Point = Point { x, y: high_label.y + high_height + 90 }
+    let score_size: Size = fonts.measure(.Joystix30, SCORE_LABEL)
+    let lives_y: f64 = score_label.y.to_f64() + score_size.w.to_f64() * 2.3
+    Hud {
+        title,
+        health,
+        health_frame,
+        high_label,
+        high: Point { x, y: high_label.y + high_height + 10 },
+        score_label,
+        score: Point { x, y: score_label.y + score_size.h + 10 },
+        lives_label: Point { x, y: (lives_y - LIFE_SIZE).to_i32() },
+        lives_x: right,
+        lives_y,
+        pause: Point { x: (right + 10.0).to_i32(), y: score_label.y + score_size.h + 100 },
+        pause_line: fonts.measure(.Outline25, "Continue").h + 10,
+        popup: fonts.measure(.Joystix15, POPUP)
+    }
+}
+
+const HIGH_LABEL: str = "High score"
+const SCORE_LABEL: str = "Score"
+const LIVES_LABEL: str = "Lives:"
+const POPUP: str = "200"
+
+const WALL: Colour = Colour { r: 0, g: 0, b: 200 }
+const DIGITS: Colour = Colour { r: 255, g: 255, b: 25 }
+const CREAM: Colour = Colour { r: 255, g: 255, b: 200 }
+
+/// Writes a number, one digit's width at a time.
+pub fn Canvas.number(mut c: Canvas, fonts: Fonts, face: Face, n: i64, at: Point) {
+    let digits: str = "$n"
+    let place: i32 = 0
+    for d in digits.chars() {
+        let digit: str = "${d.to_i64() - 48}"
+        c.text(fonts, face, digit, Point { x: at.x + place * fonts.measure(face, digit).w, y: at.y }, DIGITS)
+        place += 1
+    }
+}
+
+/// A cell's walls: three quarters of the gap between cells is left empty, and the lines on each side
+/// of it are mitred where they meet.
+fn draw_walls(mut c: Canvas, maze: Maze, cell: Cell, paint: Paint) {
+    let g: Grid = maze.grid
+    let size: i32 = g.cell.to_i32()
+    let l: i32 = g.gap.to_i32() / 2
+    let half: i32 = l / 2
+    let at: Point = g.corner(cell)
+    let x1: i32 = at.x - 1
+    let y1: i32 = at.y - 1
+    let x2: i32 = at.x + size
+    let y2: i32 = at.y + size
+    let links: Links = maze.links(cell)
+    for i in 0..half {
+        let reach: i32 = half - i
+        if !links.down {
+            c.line(Point { x: x1 - reach, y: y2 + i }, Point { x: x2 + reach, y: y2 + i }, paint)
+        } else {
+            c.line(Point { x: x1 - i, y: y2 + reach }, Point { x: x1 - i, y: y2 + l }, paint)
+            c.line(Point { x: x2 + i, y: y2 + reach }, Point { x: x2 + i, y: y2 + l }, paint)
+        }
+        if !links.up {
+            c.line(Point { x: x1 - reach, y: y1 - i }, Point { x: x2 + reach, y: y1 - i }, paint)
+        } else {
+            c.line(Point { x: x1 - i, y: y1 - reach }, Point { x: x1 - i, y: y1 - l }, paint)
+            c.line(Point { x: x2 + i, y: y1 - reach }, Point { x: x2 + i, y: y1 - l }, paint)
+        }
+        if !links.right {
+            c.line(Point { x: x2 + i, y: y1 - reach }, Point { x: x2 + i, y: y2 + reach }, paint)
+        } else {
+            c.line(Point { x: x2 + reach, y: y1 - i }, Point { x: x2 + l, y: y1 - i }, paint)
+            c.line(Point { x: x2 + reach, y: y2 + i }, Point { x: x2 + l, y: y2 + i }, paint)
+        }
+        if !links.left {
+            c.line(Point { x: x1 - i, y: y1 - reach }, Point { x: x1 - i, y: y2 + reach }, paint)
+        } else {
+            c.line(Point { x: x1 - reach, y: y1 - i }, Point { x: x1 - l, y: y1 - i }, paint)
+            c.line(Point { x: x1 - reach, y: y2 + i }, Point { x: x1 - l, y: y2 + i }, paint)
+        }
+    }
+}
+
+fn draw_maze(mut c: Canvas, assets: Assets, maze: Maze, with_food: bool, rainbow: Ripple) {
+    for i in 0..maze.grid.columns {
+        for j in 0..maze.grid.rows {
+            let cell: Cell = Cell { i, j }
+            if !maze.is_isolated(cell) {
+                let paint: Paint = if maze.is_lit(cell) { .Rainbow(rainbow) } else { .Plain(WALL) }
+                draw_walls(mut c, maze, cell, paint)
+            }
+            if with_food { draw_food_in(mut c, assets.sprites, maze, cell) }
+        }
+    }
+}
+
+fn draw_food_in(mut c: Canvas, sprites: Sprites, maze: Maze, cell: Cell) {
+    for spot in 0..SPOTS {
+        let at: Rect = maze.grid.food_rect(cell, spot)
+        match maze.food_at(cell, spot) {
+            .Dot => c.sprite(sprites, DOT_SPRITE, at),
+            .Bonus => c.sprite(sprites, BONUS_SPRITE, at),
+            .None => ()
+        }
+    }
+}
+
+fn draw_food(mut c: Canvas, sprites: Sprites, maze: Maze) {
+    for i in 0..maze.grid.columns {
+        for j in 0..maze.grid.rows { draw_food_in(mut c, sprites, maze, Cell { i, j }) }
+    }
+}
+
+/// Draws a random maze being dug.
+pub fn draw_carver(mut c: Canvas, assets: Assets, carver: Carver, frame: u64) {
+    let rainbow: Ripple = carver.maze.grid.ripple(frame)
+    c.clear(BLACK)
+    c.fill(carver.maze.grid.rect(carver.from), Colour { r: 85, g: 85, b: 85 })
+    c.fill(carver.maze.grid.rect(carver.at), WHITE)
+    draw_maze(mut c, assets, carver.maze, false, rainbow)
+}
+
+fn draw_ghost(mut c: Canvas, sprites: Sprites, skin: u64, p: GhostPose) {
+    if p.mood != .Eaten {
+        let shown: u64 = if p.mood == .Frightened { FRIGHT_SKIN } else { skin }
+        c.sprite(sprites, GHOST_SPRITE + shown * GHOST_FRAMES + p.frame, p.body)
+    }
+    let angle: f64 = match p.heading {
+        .Some(.Right) => 0.0,
+        .Some(.Left) => 180.0,
+        .Some(.Up) => -90.0,
+        .Some(.Down) => 90.0,
+        .None => return
+    }
+    c.sprite_turned(sprites, EYE_SPRITE, p.eye, angle)
+    c.sprite_turned(sprites, EYE_SPRITE, Rect { x: p.other_eye_x, ..p.eye }, angle)
+}
+
+/// Draws the level's name, the points and Pac-Man's health.
+fn draw_scores(mut c: Canvas, fonts: Fonts, l: Level, hud: Hud) {
+    c.text(fonts, .Joystix50, level_title(l.mode, l.number), hud.title, WHITE)
+    c.text(fonts, .Joystix35, HIGH_LABEL, hud.high_label, CREAM)
+    c.number(fonts, .Joystix40, l.high, hud.high)
+    c.text(fonts, .Joystix30, SCORE_LABEL, hud.score_label, WHITE)
+    c.number(fonts, .Joystix40, l.score, hud.score)
+
+    // The bar reddens as health goes. Outside the normal range the red wraps round, as it did.
+    let lost: f64 = (l.pac.full_size - l.pac.size) / (l.pac.full_size - l.pac.min_size)
+    c.fill(hud.health_frame, CREAM)
+    c.fill(hud.health, Colour { r: 200, g: 0, b: 0 })
+    c.fill(Rect { w: l.health_bar, ..hud.health }, Colour { r: (lost * 255.0).to_i32().to_u8(), g: 250, b: 0 })
+}
+
+fn draw_lives(mut c: Canvas, assets: Assets, l: Level, hud: Hud, icons: [Frames; 3], rainbow: Ripple) {
+    c.text(assets.fonts, .Joystix30, LIVES_LABEL, hud.lives_label, WHITE)
+    for n in 0..l.lives {
+        let x: f64 = hud.lives_x + n.to_f64() * (LIFE_SIZE + 10.0)
+        let at: Rect = Rect { x: x.to_f32(), y: hud.lives_y.to_f32(), w: LIFE_SIZE.to_f32(), h: LIFE_SIZE.to_f32() }
+        c.sprite(assets.sprites, PAC_SPRITE + icons[n].at, at)
+        if n + 1 == l.lives { c.outline(at, .Rainbow(rainbow)) }
+    }
+}
+
+/// Draws a level as of its last frame. `frame` moves the rainbow.
+pub fn draw_level(mut c: Canvas, assets: Assets, l: Level, icons: [Frames; 3], frame: u64) {
+    let rainbow: Ripple = l.maze.grid.ripple(frame)
+    let fonts: view Fonts = assets.fonts
+    let sprites: view Sprites = assets.sprites
+    let hud: view Hud = l.hud
+    let pac: PacPose = l.pac.pose
+    c.clear(BLACK)
+
+    draw_scores(mut c, fonts, l, hud)
+
+    draw_maze(mut c, assets, l.maze, true, rainbow)
+    c.sprite_turned(sprites, PAC_SPRITE + pac.frame, pac.body, pac.angle)
+
+    draw_lives(mut c, assets, l, hud, icons, rainbow)
+    for g in l.ghosts { draw_ghost(mut c, sprites, g.skin, g.pose) }
+
+    if l.portals.left { c.fill(l.maze.grid.left_portal(), LEFT_PORTAL) }
+    if l.portals.right { c.fill(l.maze.grid.right_portal(), RIGHT_PORTAL) }
+    if l.paused is .Some(chosen) { draw_pause_menu(mut c, fonts, hud, chosen) }
+    for at in l.popups { c.text(fonts, .Joystix15, POPUP, at, Colour { r: 0, g: 255, b: 255 }) }
+}
+
+fn draw_pause_menu(mut c: Canvas, fonts: Fonts, hud: Hud, chosen: PauseOption) {
+    for n in 0..PAUSE_OPTIONS.len() {
+        let name: str = match PAUSE_OPTIONS[n] {
+            .Continue => "Continue",
+            .MainMenu => "Main Menu",
+            .Settings => "Settings"
+        }
+        let at: Point = Point { x: hud.pause.x, y: hud.pause.y + n.to_i32() * hud.pause_line }
+        // Keeps the third line, which the original did not have, clear of the lives below it.
+        if n == 2 { at.y -= 8 }
+        if PAUSE_OPTIONS[n] == chosen {
+            c.text(fonts, .Crackman30, ">>$name", at, YELLOW)
+        } else {
+            c.text(fonts, .Outline25, name, at, WHITE)
+        }
+    }
+}
