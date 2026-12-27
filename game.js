@@ -91,8 +91,19 @@ class Game {
         this.#calls.pac_text(this.#handle, character)
     }
 
-    pointer(x, y, pressed) {
-        this.#calls.pac_pointer(this.#handle, x, y, pressed ? 1 : 0)
+    /** `what` is "move" or "press" for the mouse, or "tap" for a finger. */
+    pointer(x, y, what) {
+        this.#calls.pac_pointer(this.#handle, x, y, ["move", "press", "tap"].indexOf(what))
+    }
+
+    /** Where a finger wants Pac-Man to go: 0 up, 1 right, 2 down, 3 left. */
+    steer(way) {
+        this.#calls.pac_steer(this.#handle, way)
+    }
+
+    /** What the game waits for. See `WISH` in touch.js. */
+    wish() {
+        return this.#calls.pac_wish(this.#handle)
     }
 
     /** What the speakers have to do since the last call. */
