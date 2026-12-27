@@ -19,6 +19,13 @@ pub struct Colour {
     pub b: u8
 }
 
+/// The colour as the four bytes of a pixel that hides everything.
+@inline
+fn Colour.word(c: Colour) -> u32 { c.r.to_u32() | c.g.to_u32() << 8 | c.b.to_u32() << 16 | 0xff000000 }
+
+@inline
+fn colour_of(word: u32) -> Colour { Colour { r: word.to_u8(), g: (word >> 8).to_u8(), b: (word >> 16).to_u8() } }
+
 pub const BLACK: Colour = Colour { r: 0, g: 0, b: 0 }
 pub const WHITE: Colour = Colour { r: 255, g: 255, b: 255 }
 pub const YELLOW: Colour = Colour { r: 255, g: 255, b: 0 }
@@ -54,8 +61,8 @@ pub fn Canvas.new() -> Canvas {
 
 /// Fills the whole window, bars included.
 pub fn Canvas.clear(mut c: Canvas, colour: Colour) {
-    for x in 0..WIDTH { c.put(x * 4, colour) }
-    for y in 1..HEIGHT { c.pixels.copy_within(y * WIDTH * 4, 0, WIDTH * 4) }
+    let four: simd<u32, 4> = std.simd.u32x4.splat(colour.word())
+    for n in 0..FRAME_BYTES / 16 { std.simd.u32x4.store(four, mut c.pixels, n * 16) }
 }
 
 /// A canvas that is not for the window, with as many rows as it needs. It starts out clear.
@@ -146,6 +153,7 @@ fn Canvas.shade(mut c: Canvas, r: Rect) {
     }
 }
 
+@overflow(wrap)
 fn darken(mut row: [u8]) {
     for level in mut row { level = (level.to_u32() * 85 >> 8).to_u8() }
 }
@@ -213,10 +221,15 @@ pub fn Canvas.text(mut c: Canvas, fonts: Fonts, face: Face, text: str, at: Point
     let e: Edges = Edges.of(Rect { x: at.x.to_f32(), y: at.y.to_f32(), w: line.w.to_f32(), h: line.h.to_f32() })
     let across: Span = covered(e.left, e.right, c.columns)
     let down: Span = covered(e.top, e.bottom, c.rows)
+    let columns: Vec<u64> = []
+    for x in across.from..across.to { columns.push(sample(x, e.left, e.right, line.w)) }
     for y in down.from..down.to {
         let row: u64 = sample(y, e.top, e.bottom, line.h) * line.w
-        for x in across.from..across.to {
-            c.blend(offset(x, y), colour, line.coverage[row + sample(x, e.left, e.right, line.w)].to_u32())
+        let at: u64 = offset(across.from, y)
+        for column in columns {
+            let alpha: u32 = line.coverage[row + column].to_u32()
+            if alpha != 0 { c.blend(at, colour, alpha) }
+            at += 4
         }
     }
 }

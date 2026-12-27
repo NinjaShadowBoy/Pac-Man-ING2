@@ -53,7 +53,7 @@ struct Bar {
     front_bottom: Edge
     back_bottom: Edge
     /// The first row of the screen that it is on, and for each row from there how large things are at
-    /// the near edge of a block's side and at the far one.
+    /// the near edge of a block's side and, once needed, at the far one.
     first: i32
     near: Vec<f32>
     far: Vec<f32>
@@ -74,9 +74,14 @@ fn Bar.place(mut b: Bar, y: f32, deep: f32, bottom: f32, top: f32) {
     b.near.clear()
     b.far.clear()
     for row in b.first..first_pixel(b.front_bottom.row, SCREEN_H) {
-        let at: f32 = row.to_f32() + 0.5
-        b.near.push(scale_along(at, b.back_top, b.front_top, b.front_bottom))
-        b.far.push(scale_along(at, b.back_top, b.back_bottom, b.front_bottom))
+        b.near.push(scale_along(row.to_f32() + 0.5, b.back_top, b.front_top, b.front_bottom))
+    }
+}
+
+/// Finds the far edge of a block's side. Many rows show no sides, so this waits until one does.
+fn Bar.find_far(mut b: Bar) {
+    for n in 0..b.near.len() {
+        b.far.push(scale_along((b.first + n.to_i32()).to_f32() + 0.5, b.back_top, b.back_bottom, b.front_bottom))
     }
 }
 
@@ -98,21 +103,27 @@ fn first_pixel(at: f32, limit: i32) -> i32 { std.f32.clamp(std.f32.ceil(at - 0.5
 const SCREEN_W: i32 = 1280
 const SCREEN_H: i32 = 720
 
-/// Colours part of a row of the screen.
+/// Colours part of a row of the screen with a pixel's four bytes.
 @inline
-fn Canvas.streak(mut c: Canvas, row: i32, from: f32, to: f32, colour: Colour) {
+@overflow(wrap)
+fn Canvas.streak(mut c: Canvas, row: i32, from: f32, to: f32, word: u32) {
+    // Most sides of walls are so narrow that they show in few rows. This finds that out at least cost.
+    if std.f32.ceil(from - 0.5) >= std.f32.ceil(to - 0.5) { return }
     let first: i32 = first_pixel(from, SCREEN_W)
     let last: i32 = first_pixel(to, SCREEN_W)
     if first >= last { return }
-    let start: u64 = (row * SCREEN_W + first).to_u64() * 4
-    let count: u64 = (last - first).to_u64() * 4
-    let done: u64 = std.num.min(count, 32)
-    for n in 0..done / 4 { c.put(start + n * 4, colour) }
-    // Long ones double what is there.
-    while done < count {
-        let more: u64 = std.num.min(done, count - done)
-        c.pixels.copy_within(start + done, start, more)
-        done += more
+    let at: u64 = pixel_at(first, row)
+    let end: u64 = pixel_at(last, row)
+    if end - at >= 16 {
+        let four: simd<u32, 4> = std.simd.u32x4.splat(word)
+        while at + 16 <= end {
+            std.simd.u32x4.store(four, mut c.pixels, at)
+            at += 16
+        }
+    }
+    while at < end {
+        std.bytes.store_u32_le(mut c.pixels.items, at, word)
+        at += 4
     }
 }
 
@@ -122,7 +133,7 @@ fn Canvas.patch(mut c: Canvas, e: Eye, left: f32, top: f32, right: f32, bottom: 
     let lower: Edge = e.edge(bottom, 0.0)
     for row in first_pixel(upper.row, SCREEN_H)..first_pixel(lower.row, SCREEN_H) {
         let scale: f32 = scale_along(row.to_f32() + 0.5, upper, lower, lower)
-        c.streak(row, e.column(left, scale), e.column(right, scale), colour)
+        c.streak(row, e.column(left, scale), e.column(right, scale), colour.word())
     }
 }
 
@@ -136,31 +147,38 @@ fn scale_along(row: f32, a: Edge, b: Edge, d: Edge) -> f32 {
 
 /// Draws the tops of the blocks from `left` to `right`.
 @inline
-fn Canvas.top(mut c: Canvas, b: Bar, left: f32, right: f32, colour: Colour) {
-    c.near_rows(b, b.first, first_pixel(b.front_top.row, SCREEN_H), left, right, colour)
+fn Canvas.top(mut c: Canvas, b: Bar, left: f32, right: f32, word: u32) {
+    c.near_rows(b, b.first, first_pixel(b.front_top.row, SCREEN_H), left, right, word)
 }
 
 /// Draws their fronts.
 @inline
-fn Canvas.front(mut c: Canvas, b: Bar, left: f32, right: f32, colour: Colour) {
-    c.near_rows(b, first_pixel(b.front_top.row, SCREEN_H), first_pixel(b.front_bottom.row, SCREEN_H), left, right, colour)
+fn Canvas.front(mut c: Canvas, b: Bar, left: f32, right: f32, word: u32) {
+    c.near_rows(b, first_pixel(b.front_top.row, SCREEN_H), first_pixel(b.front_bottom.row, SCREEN_H), left, right, word)
 }
 
 @inline
-priv fn Canvas.near_rows(mut c: Canvas, b: Bar, from: i32, to: i32, left: f32, right: f32, colour: Colour) {
+priv fn Canvas.near_rows(mut c: Canvas, b: Bar, from: i32, to: i32, left: f32, right: f32, word: u32) {
     for row in from..to {
         let scale: f32 = b.near[(row - b.first).to_u64()]
-        c.streak(row, b.eye.column(left, scale), b.eye.column(right, scale), colour)
+        c.streak(row, b.eye.column(left, scale), b.eye.column(right, scale), word)
     }
 }
 
 /// Draws the left or right side of a block, whichever shows.
 @inline
-fn Canvas.flank(mut c: Canvas, b: Bar, x: f32, colour: Colour) {
-    for n in 0..b.near.len() {
-        let near: f32 = b.eye.column(x, b.near[n])
-        let far: f32 = b.eye.column(x, b.far[n])
-        c.streak(b.first + n.to_i32(), std.f32.min(near, far), std.f32.max(near, far), colour)
+fn Canvas.flank(mut c: Canvas, mut b: Bar, x: f32, word: u32) {
+    if b.far.is_empty() { b.find_far() }
+    c.streaks(b.first, x - b.eye.x, b.near, b.far, word)
+}
+
+/// Colours rows from `first` on, between something at one scale and at another. It is `aside` of the eye.
+@overflow(wrap)
+fn Canvas.streaks(mut c: Canvas, first: i32, aside: f32, near: [f32], far: [f32], word: u32) {
+    for n in 0..std.num.min(near.len(), far.len()) {
+        let p: f32 = MIDDLE_X + aside * near[n]
+        let q: f32 = MIDDLE_X + aside * far[n]
+        c.streak(first + n.to_i32(), if p < q { p } else { q }, if p < q { q } else { p }, word)
     }
 }
 
@@ -182,10 +200,27 @@ struct Model {
     blocks: Vec<u32>
     /// For each row of blocks, by z and then y, the first column that may have one and the end of them.
     spans: Vec<Span>
+    /// The blocks with a side that nothing covers, by y, then z, then x, and where each row of them ends.
+    bare: Vec<Bare>
+    ends: Vec<u64>
 }
 
+/// A block with sides that nothing covers.
+@derive(Copy)
+struct Bare {
+    x: i32
+    at: u32
+    /// Which: a bit for each of the `BARE` ones.
+    sides: u32
+}
+
+const BARE_TOP: u32 = 1
+const BARE_FRONT: u32 = 2
+const BARE_RIGHT: u32 = 4
+const BARE_LEFT: u32 = 8
+
 fn Model.new(x: f32, y: f32, wide: i32, deep: i32, tall: i32) -> Model {
-    Model { x, y, wide, deep, tall, blocks: Vec.filled<u32>(((wide + 2) * (deep + 2) * (tall + 2)).to_u64(), 0), spans: Vec.filled<Span>((deep * tall).to_u64(), Span { from: wide, to: 0 }) }
+    Model { x, y, wide, deep, tall, blocks: Vec.filled<u32>(((wide + 2) * (deep + 2) * (tall + 2)).to_u64(), 0), spans: Vec.filled<Span>((deep * tall).to_u64(), Span { from: wide, to: 0 }), bare: [], ends: [] }
 }
 
 /// Notes that a row may have blocks between two columns.
@@ -223,57 +258,83 @@ const FRONT: u32 = 1
 const SIDE: u32 = 2
 const MODEL_LIGHT: [u32; 3] = [256, 228, 208]
 
-/// The name of one side of a block, written as a colour.
+/// Whether four blocks from `n` on are all there, with others on every side that can show.
 @inline
-fn name_of(block: u64, face: u32) -> Colour {
-    let name: u32 = block.to_u32() * 4 + face
-    Colour { r: name.to_u8(), g: (name >> 8).to_u8(), b: (name >> 16).to_u8() }
+fn are_inside(here: [u32], above: [u32], before: [u32], n: u64) -> bool {
+    let least: simd<u32, 4> = std.simd.u32x4.min(std.simd.u32x4.load_slice(here, n), std.simd.u32x4.load_slice(above, n))
+    least = std.simd.u32x4.min(least, std.simd.u32x4.load_slice(before, n))
+    least = std.simd.u32x4.min(least, std.simd.u32x4.load_slice(here, n - 1))
+    least = std.simd.u32x4.min(least, std.simd.u32x4.load_slice(here, n + 1))
+    !std.simd.boolx4.any(least == std.simd.u32x4.splat(0))
 }
 
-@inline
-fn name_at(c: Canvas, at: u64) -> u32 {
-    c.pixels[at].to_u32() | c.pixels[at + 1].to_u32() << 8 | c.pixels[at + 2].to_u32() << 16
+/// Finds the blocks that can show. To be called once all of them are there.
+@overflow(wrap)
+fn Model.settle(mut m: Model) {
+    m.bare.clear()
+    m.ends.clear()
+    let row: u64 = (m.wide + 2).to_u64()
+    let layer: u64 = row * (m.deep + 2).to_u64()
+    for y in 0..m.deep {
+        for z in 0..m.tall {
+            let span: Span = m.spans[(z * m.deep + y).to_u64()]
+            if span.from < span.to {
+                let start: u64 = m.index(0, y, z)
+                // Most blocks are inside, and those are quickest to pass over in order.
+                let here: view [u32] = m.blocks[start - 1..start + row - 1]
+                let above: view [u32] = m.blocks[start - 1 + layer..start + row - 1 + layer]
+                let before: view [u32] = m.blocks[start - 1 + row..start + row - 1 + row]
+                let n: u64 = span.from.to_u64()
+                let last: u64 = span.to.to_u64()
+                while n < last {
+                    n += 1
+                    if n + 4 < row && are_inside(here, above, before, n) {
+                        n += 3
+                        continue
+                    }
+                    if here[n] == 0 || (above[n] != 0 && before[n] != 0 && here[n - 1] != 0 && here[n + 1] != 0) { continue }
+                    let sides: u32 = 0
+                    if above[n] == 0 { sides |= BARE_TOP }
+                    if before[n] == 0 { sides |= BARE_FRONT }
+                    if here[n + 1] == 0 { sides |= BARE_RIGHT }
+                    if here[n - 1] == 0 { sides |= BARE_LEFT }
+                    m.bare.push(Bare { x: n.to_i32() - 1, at: (start + n - 1).to_u32(), sides })
+                }
+            }
+            m.ends.push(m.bare.len())
+        }
+    }
 }
+
+/// The name of one side of a block, written as a pixel: the row it is in, counted from 1, then the
+/// block, then the side. No name is 0.
+@inline
+@overflow(wrap)
+fn name_of(y: i32, block: u32, face: u32) -> u32 { (y + 1).to_u32() << 24 | block << 2 | face }
 
 /// Writes the names of what shows of one row of a character, from its sides inward.
-fn Canvas.slice(mut c: Canvas, mut bar: Bar, mut shown: Vec<i32>, m: Model, y: i32) {
+@overflow(wrap)
+fn Canvas.slice(mut c: Canvas, mut bar: Bar, m: Model, y: i32) {
     let back: f32 = m.y + y.to_f32() * BLOCK
     // The first column whose left side is not right of the eye.
     let middle: i32 = std.f32.clamp((bar.eye.x - m.x) * FINE, 0.0, m.wide.to_f32()).to_i32()
-    let row: u64 = (m.wide + 2).to_u64()
-    let layer: u64 = row * (m.deep + 2).to_u64()
+    let first_end: u64 = (y * m.tall).to_u64()
     for z in 0..m.tall {
-        let span: Span = m.spans[(z * m.deep + y).to_u64()]
-        if span.from >= span.to { continue }
-        let start: u64 = m.index(0, y, z)
-        let is_placed: bool = false
-        // Most blocks are inside, and those are quickest to pass over in order.
-        shown.clear()
-        let here: view [u32] = m.blocks[start - 1..start + row - 1]
-        let above: view [u32] = m.blocks[start - 1 + layer..start + row - 1 + layer]
-        let before: view [u32] = m.blocks[start - 1 + row..start + row - 1 + row]
-        for n in span.from.to_u64() + 1..span.to.to_u64() + 1 {
-            if here[n] != 0 && (above[n] == 0 || before[n] == 0 || here[n - 1] == 0 || here[n + 1] == 0) { shown.push(n.to_i32() - 1) }
-        }
+        let at: u64 = first_end + z.to_u64()
+        let from: u64 = if at == 0 { 0 } else { m.ends[at - 1] }
+        let count: u64 = m.ends[at] - from
+        if count == 0 { continue }
+        bar.place(back, BLOCK, z.to_f32() * BLOCK, (z + 1).to_f32() * BLOCK)
+        if bar.is_off_screen() { continue }
         let left_ones: u64 = 0
-        while left_ones < shown.len() && shown[left_ones] < middle { left_ones += 1 }
-        for n in 0..shown.len() {
-            let x: i32 = if n < left_ones { shown[n] } else { shown[shown.len() - 1 - (n - left_ones)] }
-            let at: u64 = start + x.to_u64()
-            let left: f32 = m.x + x.to_f32() * BLOCK
-            let shows_top: bool = m.blocks[at + layer] == 0
-            let shows_front: bool = m.blocks[at + row] == 0
-            let shows_right: bool = m.blocks[at + 1] == 0 && left + BLOCK < bar.eye.x
-            let shows_left: bool = m.blocks[at - 1] == 0 && left > bar.eye.x
-            if !shows_top && !shows_front && !shows_right && !shows_left { continue }
-            if !is_placed {
-                bar.place(back, BLOCK, z.to_f32() * BLOCK, (z + 1).to_f32() * BLOCK)
-                is_placed = true
-            }
-            if shows_right { c.flank(bar, left + BLOCK, name_of(at, SIDE)) }
-            if shows_left { c.flank(bar, left, name_of(at, SIDE)) }
-            if shows_top { c.top(bar, left, left + BLOCK, name_of(at, TOP)) }
-            if shows_front { c.front(bar, left, left + BLOCK, name_of(at, FRONT)) }
+        while left_ones < count && m.bare[from + left_ones].x < middle { left_ones += 1 }
+        for n in 0..count {
+            let b: Bare = m.bare[from + if n < left_ones { n } else { count - 1 - (n - left_ones) }]
+            let left: f32 = m.x + b.x.to_f32() * BLOCK
+            if b.sides & BARE_RIGHT != 0 && left + BLOCK < bar.eye.x { c.flank(mut bar, left + BLOCK, name_of(y, b.at, SIDE)) }
+            if b.sides & BARE_LEFT != 0 && left > bar.eye.x { c.flank(mut bar, left, name_of(y, b.at, SIDE)) }
+            if b.sides & BARE_TOP != 0 { c.top(bar, left, left + BLOCK, name_of(y, b.at, TOP)) }
+            if b.sides & BARE_FRONT != 0 { c.front(bar, left, left + BLOCK, name_of(y, b.at, FRONT)) }
         }
     }
 }
@@ -282,7 +343,8 @@ fn Canvas.slice(mut c: Canvas, mut bar: Bar, mut shown: Vec<i32>, m: Model, y: i
 @derive(Copy)
 struct Speck {
     at: u64
-    colour: Colour
+    /// Its colour, as a pixel's four bytes.
+    word: u32
     /// How much of what is behind it shows, out of 255.
     clear: u32
 }
@@ -322,17 +384,20 @@ fn Model.sight(m: Model, e: Eye, mut names: Canvas) -> Sight {
 
     for row in top..bottom { blank(mut names.pixels.slice_mut(pixel_at(from, row), pixel_at(to, row))) }
     let bar: Bar = Bar.new(e)
-    let shown: Vec<i32> = []
-    for y in 0..m.deep { names.slice(mut bar, mut shown, m, y) }
+    for y in 0..m.deep { names.slice(mut bar, m, y) }
 
     // Count each row's pixels, and then put them in their places.
-    let count: u64 = 0
+    let found: Vec<Speck> = []
     for row in top..bottom {
-        for x in from..to {
-            let at: u64 = pixel_at(x, row)
-            if names.pixels[at + 3] == 0 { continue }
-            sight.ends[m.row_of(name_at(names, at))] += 1
-            count += 1
+        let at: u64 = pixel_at(from, row)
+        let end: u64 = pixel_at(to, row)
+        while at < end {
+            let name: u32 = std.bytes.load_u32_le(names.pixels, at)
+            if name != 0 {
+                sight.ends[(name >> 24).to_u64() - 1] += 1
+                found.push(Speck { at, word: name, clear: 0 })
+            }
+            at += 4
         }
     }
     let next: Vec<u64> = []
@@ -342,18 +407,13 @@ fn Model.sight(m: Model, e: Eye, mut names: Canvas) -> Sight {
         sum += end
         end = sum
     }
-    sight.specks = Vec.filled(count, Speck { at: 0, colour: BLACK, clear: 0 })
-    for row in top..bottom {
-        for x in from..to {
-            let at: u64 = pixel_at(x, row)
-            if names.pixels[at + 3] == 0 { continue }
-            let name: u32 = name_at(names, at)
-            let word: u32 = m.blocks[(name / 4).to_u64()]
-            let y: u64 = m.row_of(name)
-            let colour: Colour = Colour { r: word.to_u8(), g: (word >> 8).to_u8(), b: (word >> 16).to_u8() }
-            sight.specks[next[y]] = Speck { at, colour: colour.lit(MODEL_LIGHT[(name % 4).to_u64()]), clear: 255 - (word >> 24) }
-            next[y] += 1
-        }
+    sight.specks = Vec.filled(found.len(), Speck { at: 0, word: 0, clear: 0 })
+    for f in found {
+        let y: u64 = (f.word >> 24).to_u64() - 1
+        let block: u32 = m.blocks[((f.word & 0xffffff) >> 2).to_u64()]
+        let colour: Colour = colour_of(block).lit(MODEL_LIGHT[(f.word & 3).to_u64()])
+        sight.specks[next[y]] = Speck { at: f.at, word: colour.word(), clear: 255 - (block >> 24) }
+        next[y] += 1
     }
     sight
 }
@@ -361,24 +421,24 @@ fn Model.sight(m: Model, e: Eye, mut names: Canvas) -> Sight {
 @inline
 fn pixel_at(x: i32, row: i32) -> u64 { (row * SCREEN_W + x).to_u64() * 4 }
 
-/// Which row of the character a named side is in.
-@inline
-fn Model.row_of(m: Model, name: u32) -> u64 { (name / 4).to_u64() / (m.wide + 2).to_u64() % (m.deep + 2).to_u64() - 1 }
-
 /// Draws one row of a character over what is behind it.
+@overflow(wrap)
 fn Canvas.lay(mut c: Canvas, sight: Sight, y: u64) {
     let from: u64 = if y == 0 { 0 } else { sight.ends[y - 1] }
-    for s in sight.specks.slice(from, sight.ends[y]) {
-        c.pixels[s.at] = through(c.pixels[s.at], s.colour.r, s.clear)
-        c.pixels[s.at + 1] = through(c.pixels[s.at + 1], s.colour.g, s.clear)
-        c.pixels[s.at + 2] = through(c.pixels[s.at + 2], s.colour.b, s.clear)
+    for s in sight.specks[from..sight.ends[y]] {
+        let word: u32 = s.word
+        if s.clear != 0 {
+            let behind: u32 = std.bytes.load_u32_le(c.pixels, s.at)
+            word = through(behind & 255, word & 255, s.clear) | through(behind >> 8 & 255, word >> 8 & 255, s.clear) << 8
+                | through(behind >> 16 & 255, word >> 16 & 255, s.clear) << 16 | 0xff000000
+        }
+        std.bytes.store_u32_le(mut c.pixels.items, s.at, word)
     }
 }
 
 @inline
-fn through(behind: u8, colour: u8, clear: u32) -> u8 {
-    std.num.min(colour.to_u32() + (behind.to_u32() * clear + 127) / 255, 255).to_u8()
-}
+@overflow(wrap)
+fn through(behind: u32, colour: u32, clear: u32) -> u32 { std.num.min(colour + (behind * clear + 127) / 255, 255) }
 
 test "straight ahead is up, and near is large" {
     let e: Eye = Eye.at(100.0, 200.0, 3.0)
@@ -397,6 +457,7 @@ test "a clear block lets through what is behind it, once" {
             for z in 0..8 { m.set(x.to_i32(), y.to_i32(), z.to_i32(), Colour { r: 100, g: 0, b: 0 }, 155) }
         }
     }
+    m.settle()
     let names: Canvas = Canvas.with_rows(SCREEN_H)
     let sight: Sight = m.sight(e, mut names)
     let c: Canvas = Canvas.new()

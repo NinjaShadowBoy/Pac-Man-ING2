@@ -127,12 +127,13 @@ fn draw_walls(mut c: Canvas, maze: Maze, cell: Cell, paint: Paint) {
     }
 }
 
-fn draw_maze(mut c: Canvas, assets: Assets, maze: Maze, with_food: bool, rainbow: Ripple) {
+/// Draws the walls, those that flash with a paint of their own, and the food if it is wanted.
+fn draw_maze(mut c: Canvas, assets: Assets, maze: Maze, with_food: bool, flashing: Paint) {
     for i in 0..maze.grid.columns {
         for j in 0..maze.grid.rows {
             let cell: Cell = Cell { i, j }
             if !maze.is_isolated(cell) {
-                let paint: Paint = if maze.is_lit(cell) { .Rainbow(rainbow) } else { .Plain(WALL) }
+                let paint: Paint = if maze.is_lit(cell) { flashing } else { .Plain(WALL) }
                 draw_walls(mut c, maze, cell, paint)
             }
             if with_food { draw_food_in(mut c, assets.sprites, maze, cell) }
@@ -163,7 +164,7 @@ pub fn draw_carver(mut c: Canvas, assets: Assets, carver: Carver, frame: u64) {
     c.clear(BLACK)
     c.fill(carver.maze.grid.rect(carver.from), Colour { r: 85, g: 85, b: 85 })
     c.fill(carver.maze.grid.rect(carver.at), WHITE)
-    draw_maze(mut c, assets, carver.maze, false, rainbow)
+    draw_maze(mut c, assets, carver.maze, false, .Rainbow(rainbow))
 }
 
 fn draw_ghost(mut c: Canvas, sprites: Sprites, skin: u64, p: GhostPose) {
@@ -218,7 +219,7 @@ pub fn draw_level(mut c: Canvas, assets: Assets, l: Level, icons: [Frames; 3], f
 
     draw_scores(mut c, fonts, l, hud)
 
-    draw_maze(mut c, assets, l.maze, true, rainbow)
+    draw_maze(mut c, assets, l.maze, true, .Rainbow(rainbow))
     c.sprite_turned(sprites, PAC_SPRITE + pac.frame, pac.body, pac.angle)
 
     draw_lives(mut c, assets, l, hud, icons, rainbow)

@@ -439,9 +439,9 @@ priv fn Game.count_up(mut g: Game) {
     g.screen = .Tally(Tally.new(g.run.score, g.run.levels_cleared, mut g.mixer, g.now))
 }
 
-/// Brings `canvas` up to date. Cheap when nothing changed.
-pub fn Game.draw(mut g: Game) {
-    if g.drawn == .Some(g.frames) || g.frames == 0 { return }
+/// Brings `canvas` up to date. Returns false, and is cheap, when nothing changed.
+pub fn Game.draw(mut g: Game) -> bool {
+    if g.drawn == .Some(g.frames) || g.frames == 0 { return false }
     g.drawn = .Some(g.frames)
     let fonts: view Fonts = g.assets.fonts
     let shown: u64 = g.frames - 1
@@ -464,4 +464,5 @@ pub fn Game.draw(mut g: Game) {
             g.canvas.fill(Rect { x: from.to_f32(), y: 0.0, w: width, h: 1201.0 }, NIGHT)
         }
     }
+    true
 }

@@ -33,15 +33,19 @@ pub fn pac_advance(handle: u64, ms: u32) -> u32 {
     if game.is_over() { 1 } else { 0 }
 }
 
-/// Fills `pixels` with the 1280 x 720 picture as RGBA. Returns 0 if it is not that size.
+/// What the page does for the game.
+extern service Page {
+    /// Shows a 1280 x 720 picture of RGBA pixels. They stay in the game's memory and are only there during
+    /// the call: copying them for the page would take about a tenth of the time that drawing does.
+    fn show(pixels: [u8]) = "pac_show";
+}
+
+/// Has the page show the picture, if it changed since the last time.
 @export("pac_draw")
-pub fn pac_draw(handle: u64, mut pixels: [u8]) -> u32 {
-    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return 0 }
+pub fn pac_draw(handle: u64) needs { Page } {
+    let .Some(game) = std.hot.try_box_take<pacman.Game>(handle) else { return }
     defer { std.hot.box_put<pacman.Game>(handle, move game) }
-    if pixels.len() != pacman.FRAME_BYTES { return 0 }
-    game.draw()
-    pixels.copy_from(game.canvas.pixels)
-    1
+    if game.draw() { Page.show(game.canvas.pixels) }
 }
 
 /// Key codes are the places of `pacman.Key`'s names, from 0.

@@ -152,7 +152,8 @@ fn Scene.cast(mut s: Scene, sprites: Sprites, n: u64, skin: u64, p: GhostPose) {
             pupils: f.pupils,
             blink: f.blink
         }
-        s.casts[n] = Cast { looks, model: ghost_model(mut s.food, sprites, skin, p, face) }
+        s.casts[n] = Cast { looks, model: ghost_model(mut s.stage, sprites, skin, p, face) }
+        s.casts[n].model.settle()
     }
     let (x, y): (f32, f32) = middle_of(p.body)
     s.casts[n].model.x = x - (s.casts[n].model.wide / 2).to_f32() * BLOCK

@@ -11,10 +11,11 @@ const FOOD_RISE: f32 = 0.7
 
 /// The flat pictures that the 3D view raises.
 pub struct Scene {
-    /// The walls, as in the flat picture, and clear elsewhere.
-    walls: Canvas
-    /// The food, likewise. Before that, room to draw a character on its own.
-    food: Canvas
+    /// Room to draw the walls or the food as in the flat picture, or a character on its own.
+    stage: Canvas
+    /// What stands out of the walls' flat picture and of the food's.
+    walls: Relief
+    food: Relief
     /// Room to find what shows of a character.
     names: Canvas
     /// How each ghost looks, and the step of the game when that was so.
@@ -22,12 +23,25 @@ pub struct Scene {
     faced_at: u64
     /// Each ghost's blocks. They stay until its looks change.
     casts: Vec<Cast>
+    /// The same for each frame of Pac-Man, with the size and angle it had.
+    pacs: Vec<PacCast>
+}
+
+struct PacCast {
+    size: f32
+    angle: f64
+    model: Model
 }
 
 /// The largest boards go on below the window. They still have to fit in the flat pictures.
 const BOARD_ROWS: i32 = 1060
 
-pub fn Scene.new() -> Scene { Scene { walls: Canvas.with_rows(BOARD_ROWS), food: Canvas.with_rows(BOARD_ROWS), names: Canvas.with_rows(SCREEN_H), faces: [], faced_at: 0, casts: [] } }
+pub fn Scene.new() -> Scene {
+    Scene {
+        stage: Canvas.with_rows(BOARD_ROWS), walls: Relief.new(), food: Relief.new(), names: Canvas.with_rows(SCREEN_H),
+        faces: [], faced_at: 0, casts: [], pacs: []
+    }
+}
 
 /// How many rows of the flat pictures a board uses.
 fn Grid.flat_rows(g: Grid) -> i32 {
@@ -81,6 +95,7 @@ fn sin_cos(degrees: f32) -> (f32, f32) {
 
 /// Pac-Man: a ball that stands on the floor and turns about its upright axis to where it goes. The
 /// slice for the mouth is the one in its flat picture, all the way through.
+@overflow(wrap)
 fn pac_model(mut stage: Canvas, sprites: Sprites, p: PacPose) -> Model {
     let on_stage: Rect = Rect { x: STAGE, y: STAGE, w: p.body.w * FINE, h: p.body.h * FINE }
     stage.wipe(STAGE_COLUMNS, STAGE_ROWS)
@@ -89,12 +104,12 @@ fn pac_model(mut stage: Canvas, sprites: Sprites, p: PacPose) -> Model {
     let reach: i32 = std.f32.ceil(radius).to_i32()
     let size: i32 = reach * 2
     let (cx, cy): (f32, f32) = middle_of(on_stage)
-    let (x, y): (f32, f32) = middle_of(p.body)
     let (sin, cos): (f32, f32) = sin_cos(p.angle.to_f32())
     let (raised_sin, raised_cos): (f32, f32) = sin_cos(RAISED)
     let inside: f32 = std.f32.max(radius - 2.0, 1.0)
     let skin: f32 = std.f32.max(radius - SKIN, 0.0)
-    let m: Model = Model.new(x - reach.to_f32() * BLOCK, y - reach.to_f32() * BLOCK, size, size, size)
+    let m: Model = Model.new(0.0, 0.0, size, size, size)
+    let (yellow, mouth): (u32, u32) = (YELLOW.word(), MOUTH.word())
     for k in 0..size {
         let dz: f32 = (k - reach).to_f32() + 0.5
         for j in 0..size {
@@ -106,6 +121,8 @@ fn pac_model(mut stage: Canvas, sprites: Sprites, p: PacPose) -> Model {
             // last one first.
             let near: f32 = dy * raised_cos + dz * raised_sin
             let high: f32 = dz * raised_cos - dy * raised_sin
+            let start: u64 = m.index(0, j, k)
+            let (from, to): (i32, i32) = (size, 0)
             for i in std.num.max(reach - chord, 0)..std.num.min(reach + chord, size) {
                 let dx: f32 = (i - reach).to_f32() + 0.5
                 let from_middle: f32 = dx * dx + dy * dy + dz * dz
@@ -113,18 +130,35 @@ fn pac_model(mut stage: Canvas, sprites: Sprites, p: PacPose) -> Model {
                 // The picture's own edge is soft, and it is no part of the slice.
                 let off: f32 = ahead * ahead + high * high
                 let inward: f32 = if off > inside * inside { inside / std.f32.sqrt(off) } else { 1.0 }
-                let at_x: i32 = std.f32.floor(cx + ahead * inward).to_i32()
-                let at_y: i32 = std.f32.floor(cy - high * inward).to_i32()
-                if stage.solid_at(at_x, at_y).is_none() { continue }
-                m.set(i, j, k, if from_middle > skin * skin { YELLOW } else { MOUTH }, 255)
+                // Neither is below 0, so this rounds down.
+                if stage.pixels[offset((cx + ahead * inward).to_i32(), (cy - high * inward).to_i32()) + 3] < 128 { continue }
+                m.blocks[start + i.to_u64()] = if from_middle > skin * skin { yellow } else { mouth }
+                from = std.num.min(from, i)
+                to = i + 1
             }
+            if from < to { m.widen(from, to, j, k) }
         }
     }
     m
 }
 
+/// Makes Pac-Man's blocks, unless there are some that look the same, and puts them where it is. Returns
+/// which they are.
+fn Scene.cast_pac(mut s: Scene, sprites: Sprites, p: PacPose) -> u64 {
+    while s.pacs.len() <= p.frame { s.pacs.push(PacCast { size: -1.0, angle: 0.0, model: Model.new(0.0, 0.0, 1, 1, 1) }) }
+    if s.pacs[p.frame].size != p.body.w || s.pacs[p.frame].angle != p.angle {
+        s.pacs[p.frame] = PacCast { size: p.body.w, angle: p.angle, model: pac_model(mut s.stage, sprites, p) }
+        s.pacs[p.frame].model.settle()
+    }
+    let (x, y): (f32, f32) = middle_of(p.body)
+    let reach: f32 = (s.pacs[p.frame].model.wide / 2).to_f32() * BLOCK
+    s.pacs[p.frame].model.x = x - reach
+    s.pacs[p.frame].model.y = y - reach
+    p.frame
+}
+
 /// Raises the flat pictures and puts the characters among them, from the far end to the near one.
-fn Scene.show(s: Scene, mut c: Canvas, e: Eye, grid: Grid, patches: [Patch], mut sights: [Sight]) {
+fn Scene.show(s: Scene, mut c: Canvas, e: Eye, grid: Grid, rainbow: Ripple, patches: [Patch], mut sights: [Sight]) {
     c.clear(BLACK)
     for p in patches {
         c.patch(e, p.at.x * SCALE, p.at.y * SCALE, (p.at.x + p.at.w) * SCALE, (p.at.y + p.at.h) * SCALE, p.colour)
@@ -132,11 +166,11 @@ fn Scene.show(s: Scene, mut c: Canvas, e: Eye, grid: Grid, patches: [Patch], mut
     let wall: f32 = std.f32.round(grid.cell.to_f32() * SCALE * WALL_RISE)
     let food: f32 = std.f32.max(std.f32.round(grid.food_rect(Cell { i: 0, j: 0 }, CENTRE).w * SCALE * FOOD_RISE), 2.0)
     let bar: Bar = Bar.new(e)
-    let runs: Vec<Stretch> = []
+    let runs: Runs = Runs { tops: [], fronts: [] }
     let columns: i32 = grid.flat_columns()
     for y in 0..grid.flat_rows() {
-        c.raise(mut bar, mut runs, s.walls, columns, y, wall)
-        c.raise(mut bar, mut runs, s.food, columns, y, food)
+        c.raise(mut bar, mut runs, s.walls, rainbow, columns, y, wall)
+        c.raise(mut bar, mut runs, s.food, rainbow, columns, y, food)
         for sight in mut sights {
             while sight.drawn < sight.ends.len() && sight.y + sight.drawn.to_f32() * BLOCK < (y + 1).to_f32() {
                 c.lay(sight, sight.drawn)
@@ -151,68 +185,95 @@ fn Scene.show(s: Scene, mut c: Canvas, e: Eye, grid: Grid, patches: [Patch], mut
 struct Stretch {
     from: i32
     to: i32
-    colour: Colour
+    /// As a pixel's four bytes, or `FLASHING`.
+    word: u32
     /// Whether the picture goes on at its left and at its right.
     joins_left: bool
     joins_right: bool
 }
 
-/// Finds what is not clear in part of a row.
-fn Canvas.runs(flat: Canvas, y: i32, from: i32, to: i32, mut runs: Vec<Stretch>) {
-    runs.clear()
-    let last_end: i32 = -1
-    let x: i32 = from
-    let alpha: u64 = offset(from, y) + 3
-    while x < to {
-        if flat.pixels[alpha] < 128 {
-            x += 1
-            alpha += 4
-            continue
-        }
-        let first: i32 = x
-        let colour: Colour = flat.colour_at(alpha - 3)
-        while x < to && flat.pixels[alpha] >= 128 && flat.colour_at(alpha - 3) == colour {
-            x += 1
-            alpha += 4
-        }
-        let joins_left: bool = last_end == first
-        if joins_left { runs[runs.len() - 1].joins_right = true }
-        runs.push(Stretch { from: first, to: x, colour, joins_left, joins_right: false })
-        last_end = x
-    }
+/// Stands for the colours of the rainbow, which change all the time.
+const FLASHING: u32 = 0
+/// How flat pictures for a relief mark it. Nothing else in them has this colour.
+const FLASHING_MARK: Colour = Colour { r: 1, g: 2, b: 3 }
+
+/// What is not clear in a flat picture, row by row. Finding it takes longer than drawing it, so it is
+/// kept until the board changes.
+struct Relief {
+    /// The board it shows.
+    board: Option<Maze>
+    tops: Vec<Stretch>
+    /// The parts with nothing below them, whose fronts show.
+    fronts: Vec<Stretch>
+    /// Where each row's end.
+    top_ends: Vec<u64>
+    front_ends: Vec<u64>
 }
+
+fn Relief.new() -> Relief { Relief { board: .None, tops: [], fronts: [], top_ends: [], front_ends: [] } }
 
 @inline
 fn Canvas.colour_at(c: Canvas, at: u64) -> Colour { Colour { r: c.pixels[at], g: c.pixels[at + 1], b: c.pixels[at + 2] } }
 
-/// Raises one row of a flat picture.
-fn Canvas.raise(mut c: Canvas, mut bar: Bar, mut runs: Vec<Stretch>, flat: Canvas, columns: i32, y: i32, height: f32) {
-    bar.place(y.to_f32(), 1.0, 0.0, height)
-    if bar.is_off_screen() { return }
-    let e: Eye = bar.eye
-    // What shows is widest at the back of the floor.
-    let half: f32 = MIDDLE_X / bar.back_bottom.scale
-    let from: i32 = std.f32.clamp(e.x - half, 0.0, columns.to_f32()).to_i32()
-    let to: i32 = std.f32.clamp(e.x + half + 1.0, 0.0, columns.to_f32()).to_i32()
-    flat.runs(y, from, to, mut runs)
-    // First the flanks, from the sides inward, and then the tops and fronts that may cover them.
-    for r in runs {
-        if !r.joins_right && r.to.to_f32() < e.x { c.flank(bar, r.to.to_f32(), r.colour.lit(SIDE_LIGHT)) }
-    }
-    for n in 0..runs.len() {
-        let r: Stretch = runs[runs.len() - 1 - n]
-        if !r.joins_left && r.from.to_f32() > e.x { c.flank(bar, r.from.to_f32(), r.colour.lit(SIDE_LIGHT)) }
-    }
-    for r in runs {
-        c.top(bar, r.from.to_f32(), r.to.to_f32(), r.colour)
-        // Fronts show only where the next row toward the viewer leaves them free.
-        let x: i32 = r.from
-        while x < r.to {
-            let first: i32 = x
-            while x < r.to && !is_covered(flat, x, y) { x += 1 }
-            if first < x { c.front(bar, first.to_f32(), x.to_f32(), r.colour.lit(FRONT_LIGHT)) }
-            while x < r.to && is_covered(flat, x, y) { x += 1 }
+/// Reads a flat picture.
+fn Relief.read(mut r: Relief, flat: Canvas, columns: i32, rows: i32) {
+    r.tops.clear()
+    r.fronts.clear()
+    r.top_ends.clear()
+    r.front_ends.clear()
+    for y in 0..rows {
+        let start: u64 = offset(0, y)
+        let row: view [u8] = flat.pixels[start..offset(columns, y)]
+        let last_end: u64 = 0
+        let x: u64 = 0
+        let end: u64 = columns.to_u64()
+        while x < end {
+            if row[x * 4 + 3] < 128 {
+                x += 1
+                continue
+            }
+            let first: u64 = x
+            let word: u32 = std.bytes.load_u32_le(row, x * 4) | 0xff000000
+            while x < end && row[x * 4 + 3] >= 128 && std.bytes.load_u32_le(row, x * 4) | 0xff000000 == word { x += 1 }
+            let joins_left: bool = first > 0 && last_end == first
+            if joins_left { r.tops[r.tops.len() - 1].joins_right = true }
+            if word == FLASHING_MARK.word() { word = FLASHING }
+            r.tops.push(Stretch { from: first.to_i32(), to: x.to_i32(), word, joins_left, joins_right: false })
+            last_end = x
+            // Fronts show only where the next row toward the viewer leaves them free.
+            let at: u64 = first
+            while at < x {
+                let from: u64 = at
+                while at < x && !is_covered(flat, at.to_i32(), y) { at += 1 }
+                if from < at { r.fronts.push(Stretch { from: from.to_i32(), to: at.to_i32(), word, joins_left: false, joins_right: false }) }
+                while at < x && is_covered(flat, at.to_i32(), y) { at += 1 }
+            }
         }
+        r.top_ends.push(r.tops.len())
+        r.front_ends.push(r.fronts.len())
+    }
+}
+
+/// Brings the reliefs up to date with a board.
+fn Scene.look_at(mut s: Scene, assets: Assets, maze: Maze, with_food: bool) {
+    let (columns, rows): (i32, i32) = (maze.grid.flat_columns(), maze.grid.flat_rows())
+    let has_walls: bool = if s.walls.board is .Some(shown) { maze.has_walls_of(shown) } else { false }
+    if !has_walls {
+        s.stage.wipe(columns, rows)
+        draw_maze(mut s.stage, assets, maze, false, .Plain(FLASHING_MARK))
+        s.walls.read(s.stage, columns, rows)
+        s.walls.board = .Some(maze.clone())
+    }
+    if !with_food {
+        s.food = Relief.new()
+        return
+    }
+    let has_food: bool = if s.food.board is .Some(shown) { maze.has_food_of(shown) } else { false }
+    if !has_food {
+        s.stage.wipe(columns, rows)
+        draw_food(mut s.stage, assets.sprites, maze)
+        s.food.read(s.stage, columns, rows)
+        s.food.board = .Some(maze.clone())
     }
 }
 
@@ -220,19 +281,78 @@ fn Canvas.raise(mut c: Canvas, mut bar: Bar, mut runs: Vec<Stretch>, flat: Canva
 @inline
 fn is_covered(flat: Canvas, x: i32, y: i32) -> bool { y + 1 < BOARD_ROWS && flat.pixels[offset(x, y + 1) + 3] >= 128 }
 
+/// What shows of one row of a relief, with the rainbow's colours.
+struct Runs {
+    tops: Vec<Stretch>
+    fronts: Vec<Stretch>
+}
+
+/// Copies the part of a row that is between two columns, and gives what flashes its colours.
+fn show_row(mut runs: Vec<Stretch>, all: [Stretch], y: i32, from: i32, to: i32, rainbow: Ripple) {
+    runs.clear()
+    for r in all {
+        if r.to <= from || r.from >= to { continue }
+        if r.word != FLASHING {
+            runs.push(r)
+            continue
+        }
+        let end: i32 = std.num.min(r.to, to)
+        let x: i32 = std.num.max(r.from, from)
+        let joins_left: bool = r.joins_left
+        while x < end {
+            let first: i32 = x
+            let colour: Colour = rainbow.colour_at(x, y)
+            while x < end && rainbow.colour_at(x, y) == colour { x += 1 }
+            runs.push(Stretch { from: first, to: x, word: colour.word(), joins_left, joins_right: x < end || r.joins_right })
+            joins_left = true
+        }
+    }
+}
+
+@inline
+fn Relief.row_of(ends: [u64], y: u64) -> (u64, u64) { (if y == 0 { 0 } else { ends[y - 1] }, ends[y]) }
+
+/// Raises one row of a flat picture.
+fn Canvas.raise(mut c: Canvas, mut bar: Bar, mut runs: Runs, relief: Relief, rainbow: Ripple, columns: i32, y: i32, height: f32) {
+    if y.to_u64() >= relief.top_ends.len() { return }
+    let (first, last): (u64, u64) = Relief.row_of(relief.top_ends, y.to_u64())
+    if first == last { return }
+    bar.place(y.to_f32(), 1.0, 0.0, height)
+    if bar.is_off_screen() { return }
+    let e: Eye = bar.eye
+    // What shows is widest at the back of the floor.
+    let half: f32 = MIDDLE_X / bar.back_bottom.scale
+    let from: i32 = std.f32.clamp(e.x - half, 0.0, columns.to_f32()).to_i32()
+    let to: i32 = std.f32.clamp(e.x + half + 1.0, 0.0, columns.to_f32()).to_i32()
+    let (first_front, last_front): (u64, u64) = Relief.row_of(relief.front_ends, y.to_u64())
+    show_row(mut runs.tops, relief.tops[first..last], y, from, to, rainbow)
+    show_row(mut runs.fronts, relief.fronts[first_front..last_front], y, from, to, rainbow)
+    // First the flanks, from the sides inward, and then the tops and fronts that may cover them.
+    for r in runs.tops {
+        if !r.joins_right && r.to.to_f32() < e.x { c.flank(mut bar, r.to.to_f32(), lit_word(r.word, SIDE_LIGHT)) }
+    }
+    for n in 0..runs.tops.len() {
+        let r: Stretch = runs.tops[runs.tops.len() - 1 - n]
+        if !r.joins_left && r.from.to_f32() > e.x { c.flank(mut bar, r.from.to_f32(), lit_word(r.word, SIDE_LIGHT)) }
+    }
+    for r in runs.tops { c.top(bar, r.from.to_f32(), r.to.to_f32(), r.word) }
+    for r in runs.fronts { c.front(bar, r.from.to_f32(), r.to.to_f32(), lit_word(r.word, FRONT_LIGHT)) }
+}
+
+@inline
+fn lit_word(word: u32, light: u32) -> u32 { colour_of(word).lit(light).word() }
+
 /// `draw_carver`, raised. All of the board shows.
 pub fn draw_carver_in_3d(mut c: Canvas, mut s: Scene, assets: Assets, carver: Carver, frame: u64) {
     let grid: Grid = carver.maze.grid
-    s.walls.wipe(grid.flat_columns(), grid.flat_rows())
-    draw_maze(mut s.walls, assets, carver.maze, false, grid.ripple(frame))
-    s.food.wipe(grid.flat_columns(), grid.flat_rows())
+    s.look_at(assets, carver.maze, false)
     let first: Rect = grid.rect(Cell { i: 0, j: 0 })
     let last: Rect = grid.rect(Cell { i: grid.columns - 1, j: grid.rows - 1 })
     let whole: Rect = Rect { x: first.x, y: first.y, w: last.x + last.w - first.x, h: last.y + last.h - first.y }
     let (x, y): (f32, f32) = middle_of(whole)
     let e: Eye = Eye.at(x, y, WHOLE_SHOWN / (whole.h * SCALE))
     let nobody: Vec<Sight> = []
-    s.show(mut c, e, grid, [
+    s.show(mut c, e, grid, grid.ripple(frame), [
         Patch { at: grid.rect(carver.from), colour: Colour { r: 85, g: 85, b: 85 } },
         Patch { at: grid.rect(carver.at), colour: WHITE }
     ], mut nobody)
@@ -270,8 +390,8 @@ pub fn draw_level_in_3d(mut c: Canvas, mut s: Scene, assets: Assets, l: Level, i
     let grid: Grid = l.maze.grid
     let (x, y): (f32, f32) = middle_of(l.pac.pose.body)
     let e: Eye = Eye.at(x, y, STEP_SHOWN / ((grid.cell + grid.gap).to_f32() * SCALE))
-    let pac: Model = pac_model(mut s.food, assets.sprites, l.pac.pose)
-    let sights: Vec<Sight> = [pac.sight(e, mut s.names)]
+    let pac: u64 = s.cast_pac(assets.sprites, l.pac.pose)
+    let sights: Vec<Sight> = [s.pacs[pac].model.sight(e, mut s.names)]
     s.liven(l.ghosts, l.pac.pose, frame)
     for n in 0..l.ghosts.len() {
         let body: Rect = l.ghosts[n].pose.body
@@ -280,15 +400,12 @@ pub fn draw_level_in_3d(mut c: Canvas, mut s: Scene, assets: Assets, l: Level, i
         s.cast(assets.sprites, n, l.ghosts[n].skin, l.ghosts[n].pose)
         sights.push(s.casts[n].model.sight(e, mut s.names))
     }
-    s.walls.wipe(grid.flat_columns(), grid.flat_rows())
-    draw_maze(mut s.walls, assets, l.maze, false, grid.ripple(frame))
-    s.food.wipe(grid.flat_columns(), grid.flat_rows())
-    draw_food(mut s.food, assets.sprites, l.maze)
+    s.look_at(assets, l.maze, true)
 
     let patches: Vec<Patch> = []
     if l.portals.left { patches.push(Patch { at: grid.left_portal(), colour: LEFT_PORTAL }) }
     if l.portals.right { patches.push(Patch { at: grid.right_portal(), colour: RIGHT_PORTAL }) }
-    s.show(mut c, e, grid, patches, mut sights)
+    s.show(mut c, e, grid, grid.ripple(frame), patches, mut sights)
 
     let hud: Hud = l.hud.in_corners()
     c.use_whole_width(true)

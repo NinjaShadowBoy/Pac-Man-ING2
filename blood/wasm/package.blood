@@ -3,6 +3,7 @@ Package {
     name: "wasm"
     version: "1.0.0"
     caps: []
-    ffi: Ffi { symbols: ["pac_*"] }
+    // `pac_show` is the page's, so the linker does not find it.
+    ffi: Ffi { symbols: ["pac_*"], common: Link { ld_flags: ["--allow-undefined"] } }
     deps: [Dep { name: "pacman" }]
 }

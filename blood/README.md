@@ -57,9 +57,14 @@ To add a track, put the file in `web/sounds/music`, add it to the first part of 
 - `wasm/`: the few calls the page makes.
 - `web/`: the page. It passes on keys and swipes (`touch.js`), shows the picture, plays the sounds and
   stores the save.
+  The game has the page show each picture straight from its memory (`pac_show`), without a copy.
 - `desktop/`: the Linux program: a window, the sound, and the save. `vendor/minimp3` reads the music.
 - `tools/`: `pack` makes `web/assets.bin` from `assets/`; `replay` plays a script without a screen;
   `bake_fonts.c` makes `assets/fonts.bin` and is only needed again if a font changes.
+
+The 3D view is drawn without the graphics card, so that it looks the same everywhere, and has to be quick
+enough for a phone. What seldom changes is kept: what stands out of the walls and the food (`Relief`), and
+the blocks of the characters.
 
 `blood test` runs the tests. Three of them replay 30 seconds of play and check every position, score
 and sound against runs that were compared with the C game. They need `web/assets.bin`, so build first.

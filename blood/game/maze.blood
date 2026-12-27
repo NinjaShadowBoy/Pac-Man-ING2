@@ -86,7 +86,7 @@ pub const SPOTS: u64 = 5
 const CENTRE: u64 = 4
 
 /// Where the cells of a board are on screen.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Grid {
     pub columns: i32
     pub rows: i32
@@ -254,6 +254,13 @@ pub fn Maze.eat(mut m: Maze, c: Cell, spot: u64) {
 }
 
 pub fn Maze.is_lit(m: Maze, c: Cell) -> bool { m.grid.is_portal(c) || m.lit[m.grid.index(c)] }
+
+/// Whether a picture of the walls, and of which of them flash, would be the same.
+pub fn Maze.has_walls_of(m: Maze, other: Maze) -> bool {
+    m.grid == other.grid && m.across == other.across && m.along == other.along && m.lit == other.lit
+}
+
+pub fn Maze.has_food_of(m: Maze, other: Maze) -> bool { m.grid == other.grid && m.food == other.food }
 
 /// Moves the flashing on by one cell. The portals always flash.
 pub fn Maze.spread_light(mut m: Maze) {
