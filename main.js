@@ -17,25 +17,54 @@ const SHORTEST_FRAME_MS = 10, QUICK_MS = 3
 const canvas = document.getElementById("screen")
 const context = canvas.getContext("2d", { alpha: false })
 const gate = document.getElementById("gate")
+const install = document.getElementById("install")
 
 let speakers = null
 let game = null
 /** Brings the game and its sounds up to a moment. Set while a game is being played. */
 let catchUp = null
+let installPrompt = null
+
+if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(error => console.warn("Offline mode unavailable:", error))
+}
+
+addEventListener("beforeinstallprompt", event => {
+    event.preventDefault()
+    installPrompt = event
+    install.hidden = gate.hidden
+})
+
+addEventListener("appinstalled", () => {
+    installPrompt = null
+    install.hidden = true
+})
+
+install.addEventListener("click", async event => {
+    event.stopPropagation()
+    if (!installPrompt) return
+    const prompt = installPrompt
+    installPrompt = null
+    install.hidden = true
+    await prompt.prompt()
+    await prompt.userChoice
+})
 
 /** Shows a message over the game and waits for a key or a click, which browsers want before any sound. */
 function waitAtGate(message) {
     gate.textContent = message
     gate.disabled = false
     gate.hidden = false
+    install.hidden = !installPrompt
     gate.focus()
     return new Promise(resolve => {
         const listening = new AbortController()
         const go = event => {
-            if (event.type === "keydown" && isForBrowser(event)) return
+            if (event.type === "keydown" && (isForBrowser(event) || event.target === install)) return
             event.preventDefault()
             listening.abort()
             gate.hidden = true
+            install.hidden = true
             canvas.focus()
             resolve()
         }
@@ -50,6 +79,7 @@ function fail(error) {
     game = null
     gate.hidden = false
     gate.disabled = true
+    install.hidden = true
     gate.textContent = `Something went wrong: ${error.message}\nReload the page to try again.`
 }
 
